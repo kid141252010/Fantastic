@@ -4,8 +4,8 @@
 
 **浏览器里的音乐网页播放器：Apple Music 与 QQ 音乐同在一个播放器——无损、杜比全景声与 MV，全部由 WebAssembly 在本地解密。**
 
-[![Release](https://img.shields.io/github/v/release/itouakirai/am-hook)](https://github.com/itouakirai/am-hook/releases/latest)
-[![Build Test](https://github.com/itouakirai/am-hook/actions/workflows/build-test.yml/badge.svg)](https://github.com/itouakirai/am-hook/actions/workflows/build-test.yml)
+[![Release](https://img.shields.io/github/v/release/kid141252010/Fantastic)](https://github.com/kid141252010/Fantastic/releases/latest)
+[![Build Test](https://github.com/kid141252010/Fantastic/actions/workflows/build-test.yml/badge.svg)](https://github.com/kid141252010/Fantastic/actions/workflows/build-test.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 [![Telegram](https://img.shields.io/badge/Telegram-apple__music__alac-26A5E4?logo=telegram)](https://t.me/apple_music_alac)
 [![QQ Group](https://img.shields.io/badge/QQ_Group-AMLL_678038548-12B7F5?logo=qq)](https://qun.qq.com/universal-share/share?ac=1&authKey=1ao3fc9n1aN4ese64QmDs6mOZgvdB7YfR1K9y0YncbQp1%2Bz61x3EKfMCROv9MHhv&busi_data=eyJncm91cENvZGUiOiI2NzgwMzg1NDgiLCJ0b2tlbiI6IkJrWmNuZUt6bjAwcDFEWFZxN3FRQlNUeWhyd21BbEU3RXBrbWl6VkpKMnAxeUI0WVhQd01rNThkSE9nU0ZGeU8iLCJ1aW4iOiIzMzE5NDA2NDMzIn0=&data=_3dZowj6FqunhT1cxI3F_NM2b8r-Cv1IYvqZQAG2z6TO-8baaR3Lj5UiKhuGOo3VvCLc9dp8F2-IfW7iTdoEyQ&svctype=4&tempid=h5_group_info)
@@ -17,7 +17,7 @@
 
 </div>
 
-Fantastic 是一个用 Rust 编写的音乐网页播放器，把 **Apple Music** 和 **QQ 音乐**放进同一个播放器：两边各自独立队列、共用播放条与歌词界面。网易云音乐（NCM）音源待开发。
+Fantastic 是一个用 Rust 编写的音乐网页播放器，把 **Apple Music** 和 **QQ 音乐**放进同一个播放器：两边各自独立队列、共用播放条与歌词界面，也支持网易云音乐（NCM）音源。
 
 在线体验：<https://music.1412.tech>
 
@@ -36,9 +36,10 @@ QQ 页面地址使用本站前缀加官网链接，例如 `/https://y.qq.com/n/r
 **Apple Music**
 
 - 全部音质：无损 ALAC（最高 24-bit / 192 kHz）、杜比全景声、AAC / HE-AAC / 双耳 / 缩混，以及最高 4K 杜比视界的 MV。
-- **浏览器内解密**：服务端只与 wrapper-lite 通信，媒体由浏览器直连 Apple CDN，在 Web Worker 中用 WebAssembly 解密。
-- 搜索、新发现、排行榜、广播与电台，专辑 / 歌单 / 艺人 / 编辑页；AutoMix 过渡。
-- 批量下载（iTunes 标签、封面、歌词，ZIP / 文件夹 / 逐个文件，文件名模板），动态封面可随专辑 / 歌单保存，任何封面都能右键或长按单独保存；ALAC 缺陷检测。
+- **浏览器内解密**：服务端连接 wrapper-lite；媒体由浏览器直接从 Apple CDN 获取，并在 Web Worker 中用 WebAssembly 解密。
+- 搜索、为你推荐（账号的个性化主页）、新发现、排行榜、广播与电台，以及专辑 / 歌单 / 艺人 / 编辑页；支持 AutoMix 过渡与逐字歌词。
+- 批量下载并写入 iTunes 标签、封面与歌词，可保存为 ZIP / 文件夹 / 文件并使用文件名模板；专辑、歌单或单独封面均可保存动态封面。
+- ALAC 缺陷检测：无需请求 `/key`，检查整张专辑中末尾被覆盖的原样帧，并显示打包日期与前 15 秒的实际位深、频宽。
 
 **QQ 音乐**
 

@@ -3,19 +3,27 @@ import { trackKey } from '../sources/track.mjs';
 //   /new 与 /https://music.apple.com/{cc}/new                新发现（groupings?name=music；/new 跟随主地区）
 //   /radio 与 /https://music.apple.com/{cc}/radio            广播（groupings?name=radio；/radio 跟随主地区）。填过 media-user-token 时
 //                                                            另有「你的电台」：个人电台与最近播放的电台（官网 recently-played-radio-shelf）
+//   /home 与 /https://music.apple.com/{cc}/home              为你推荐（官网「主页」，/v1/me/recommendations?name=listen-now）：内容随
+//                                                            media-user-token 的账号而定，地区与曲库语言按账号地区；没有 token 时提示填写
+//   /home/see-all/{推荐 ID}                                   为你推荐区块的「查看全部」（官网 ListenNowSeeAllPageIntent，没有官网地址）
 //   /https://music.apple.com/{cc}/grouping/{id}              分组页（groupings/{id}，如「音乐视频」、各风格页）
 //   /https://music.apple.com/{cc}/multi-room/{id}            multi-room（multirooms/{id}：头图 + 区块）
 //   /https://music.apple.com/{cc}/curator/{slug}/{id}        策展人（有分组时与新发现相同的区块，否则为歌单网格）
 //   /https://music.apple.com/{cc}/room/{id}                  room（区块的「查看全部」：rooms/{id} 的全部内容，分页加载）
+//   /https://music.apple.com/{cc}/artist/{slug}/{id}/see-all?section=<区块>
+//                                                            艺人页区块的「查看全部」（artists/{id}/view/<区块>，每页 100 个，
+//                                                            点「显示更多」取 next 的下一页）
 //
 // 区块按 editorialElementKind 排版（官网 vV）：316 hero 大卡、326 / 327 / 345 / 387 货架（歌曲为四行曲目列，
 // 专辑 / 歌单为方形封面，电台为横向卡片，视频为 16:9）、385 砖块、391 / 405 链接、404 段落；其余跳过。
 // 货架的列数与官网 shelf-grid 的 grid-type 相同（见 app.css .ed-shelf）。
 import { createActions, setPlayButton, targetOf, pagePath, songEntry, playable, artistLinks } from './actions.mjs';
-import { tokenTail, personalStation, recentStations } from '/assets/station.mjs';
+import {
+  tokenTail, personalStation, recentStations, accountStorefront, recommendations, recommendationSeeAll, askToken, onTokenChange,
+} from '/assets/station.mjs';
 import { amp, artUrl } from '../amp.mjs';
 import { ampFetch } from '../amp-fetch.mjs';
-import { CHART_KEYS, CHARTS_LINK, resolveLink as resolveEditorialLink } from './links.mjs';
+import { ARTIST_SECTIONS, CHART_KEYS, CHARTS_LINK, resolveLink as resolveEditorialLink } from './links.mjs';
 
 const { formatTime } = window.AmHook;
 const { AmDecrypt, AmI18n } = window;
@@ -113,6 +121,24 @@ const CHART_SEE_ALL_PARAMS = {
   extend: 'artistUrl',
 };
 
+/**
+ * 官网 ArtistDetailSeeAllPageIntent（Ede）：artists/{id}/view/<区块>，with=attributes 带回区块标题。
+ * 官网每页 20 个、滚到底部再取；这里每页取 amp-api 允许的最多 100 个，歌曲另带专辑（专辑列与「前往专辑」）
+ */
+const ARTIST_SEE_ALL_PARAMS = {
+  platform: 'web',
+  limit: '100',
+  with: 'attributes',
+  'include[songs]': 'artists,albums',
+  'include[albums]': 'artists',
+  'include[music-videos]': 'artists',
+  'omit[resource:artists]': 'autos',
+  'art[url]': 'c,f',
+  extend: 'artistUrl',
+};
+/** 艺人自己的作品：副标题为年份（与艺人页货架相同），其余为所属艺人 */
+const ARTIST_OWN_WORK = new Set(['featured-albums', 'full-albums', 'music-videos', 'singles', 'live-albums', 'compilation-albums']);
+
 /** 排行榜的类型列表（官网 EV：/v1/catalog/{cc}/genres），按地区与语言缓存 */
 const genreCache = new Map();
 function chartGenres(cc, l) {
@@ -139,10 +165,32 @@ const ALL_GENRES = '34';
 const RANKED_CHARTS = new Set(['songs', 'playlists', 'albums', 'music-videos']);
 const CHARTS_PATH = /^\/new\/top-charts(?:\/([a-z-]+))?\/?$/;
 
+/**
+ * 为你推荐的数据：同一页面会话里来回进出（如打开专辑再返回）时不重复请求（响应约 300 KB，服务端不缓存因人而异的数据）。
+ * token 末尾几位:语言 → { at, promise }
+ */
+const forYouCache = new Map();
+const FOR_YOU_CACHE_MS = 5 * 60 * 1000;
+
+function cachedRecommendations(l) {
+  const key = `${tokenTail()}:${l || ''}`;
+  const hit = forYouCache.get(key);
+  if (hit && Date.now() - hit.at < FOR_YOU_CACHE_MS) return hit.promise;
+  // 不传页面的 signal：离开页面时请求照常完成并留在缓存里
+  const promise = recommendations({ l });
+  forYouCache.set(key, { at: Date.now(), promise });
+  promise.catch(() => forYouCache.delete(key));
+  return promise;
+}
+
 /** 地址 → 页面：{ kind, cc, id, follow, chart, genre }；follow 为 true 时地区跟随主地区（/new、/new/top-charts） */
 function parsePage(url) {
   if (url.pathname === '/new') return { kind: 'new', cc: AmI18n.storefront, id: '', follow: true };
   if (/^\/radio\/?$/.test(url.pathname)) return { kind: 'radio', cc: AmI18n.storefront, id: '', follow: true };
+  // 为你推荐：地区在加载时换成 token 所属账号的地区（官网地址里的地区不影响内容）
+  const forYou = url.pathname.match(/^\/home(?:\/see-all\/([0-9A-Za-z._-]{1,128}))?\/?$/);
+  if (forYou) return { kind: 'for-you', cc: AmI18n.storefront, id: forYou[1] || '', follow: false };
+  if (/^\/https:\/\/music\.apple\.com\/[a-z]{2}\/home\/?$/i.test(url.pathname)) return { kind: 'for-you', cc: AmI18n.storefront, id: '', follow: false };
   const path = decodeURIComponent(url.pathname.slice(1));
   const local = url.pathname.match(CHARTS_PATH);
   const link = !local && path.match(CHARTS_LINK);
@@ -153,6 +201,14 @@ function parsePage(url) {
     const genreId = url.searchParams.get('genreId') || '';
     const genre = GENRE_CHARTS.has(chart) && /^\d+$/.test(genreId) ? genreId : ALL_GENRES;
     return { kind: 'charts', cc: local ? AmI18n.storefront : link[1].toLowerCase(), id: '', follow: !!local, chart, genre };
+  }
+  // 艺人页区块的「查看全部」：…/see-all?section=<区块> 或 …/<区块>（官网把 top-music-videos 当作 music-videos）
+  const seeAll = path.match(/^https:\/\/music\.apple\.com\/([a-z]{2})\/artist\/([^/?#]+)\/(\d+)\/([a-z-]+)\/?$/i);
+  if (seeAll) {
+    const name = seeAll[4].toLowerCase();
+    const section = name === 'see-all' ? url.searchParams.get('section') || '' : name;
+    if (!ARTIST_SECTIONS.includes(section)) return null;
+    return { kind: 'artist', cc: seeAll[1].toLowerCase(), slug: seeAll[2], id: seeAll[3], follow: false, section: section === 'top-music-videos' ? 'music-videos' : section };
   }
   const m = path.match(/^https:\/\/music\.apple\.com\/([a-z]{2})\/(new|radio|room|multi-room|grouping|curator)(?:\/(?:[^/?#]+\/)?(\d+))?/i);
   if (!m) return null;
@@ -275,6 +331,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   /** 副标题（官网 Ooe）：歌单为作者，专辑 / 歌曲为艺人，其余取说明 */
   function subtitleOf(res) {
     const a = res.attributes || {};
+    if (model && model.grid && model.grid.ownWork && (res.type === 'albums' || res.type === 'music-videos')) return (a.releaseDate || '').slice(0, 4);
     switch (res.type) {
       case 'artists': return (a.genreNames || [])[0] || '';
       case 'stations': return shortNotes(a);
@@ -523,6 +580,84 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     return section('', headWith(t('radio.mine'), ''), shelf('G', 1, stations.map((res) => squareLockup(res))));
   }
 
+  /* ---------- 为你推荐：personal-recommendation 区块，按 display.kind 排版（官网 ListenNow 的各 shelf） ---------- */
+  const recoTitle = (rec) => ((rec.attributes || {}).title || {}).stringForDisplay || '';
+
+  /**
+   * 竖版大卡（官网 MusicNotesHeroShelf，如「专属精选推荐」）：上方是推荐理由（meta.reason），卡片为 3:4 的 superHeroTall，
+   * 底部压着标题与简介；没有竖版图时以封面主色打底、方形封面居上
+   */
+  function posterCard(res) {
+    const a = res.attributes;
+    const meta = res.meta || {};
+    const reason = (meta.reason && meta.reason.stringForDisplay) || '';
+    const tall = a.editorialArtwork && a.editorialArtwork.superHeroTall;
+    const art = tall || a.artwork;
+    const link = linkFor(res);
+    const notes = shortNotes(a) || (meta.subtitle && meta.subtitle.stringForDisplay) || subtitleOf(res);
+    const media = tall ? img(artUrl(tall, 600, 800, 'sr'), a.name || '')
+      : el('span', { className: 'fy-poster-square' }, img(artUrl(a.artwork, 480, 480, res.type === 'artists' ? 'cc' : 'sr'), a.name || ''));
+    const cardNode = el(link ? 'a' : 'div', { className: `fy-poster${tall ? '' : ' square'}`, ...linkProps(link), style: art && art.bgColor ? `--art-bg:#${art.bgColor}` : '' },
+      media,
+      el('span', { className: 'fy-poster-text' },
+        el('span', { className: 'fy-poster-title', textContent: a.name || '' }),
+        notes && notes !== a.name ? el('span', { className: 'fy-poster-notes', textContent: notes }) : null));
+    // 悬停按钮叠在卡片上（不盖住上方的推荐理由）
+    const box = el('div', { className: 'fy-poster-box' }, cardNode);
+    if (LOCAL_KINDS.has(res.type)) box.append(actions.coverActions(targetOf(res, country)));
+    return el('div', { className: 'card-wrap fy-poster-wrap' }, el('p', { className: 'fy-reason', textContent: reason || ' ' }), box);
+  }
+
+  /** 一个区块；标题在有「查看全部」时进入 /home/see-all/{id}。不认识的排版按封面货架显示 */
+  function renderReco(rec) {
+    const a = rec.attributes || {};
+    const items = withAttrs(rel(rec, 'contents'));
+    if (!items.length) return null;
+    const head = headWith(recoTitle(rec), a.hasSeeAll ? `/home/see-all/${encodeURIComponent(rec.id)}` : '');
+    const kind = (a.display && a.display.kind) || '';
+    const lockup = (res) => (VIDEO_TYPES.has(res.type) ? videoLockup(res) : squareLockup(res));
+    if (kind === 'MusicNotesHeroShelf') return section('fy-poster-section', head, shelf('P', 1, items.map(posterCard)));
+    if (kind === 'MusicSuperHeroShelf') {
+      const cards = items.map((res) => {
+        const e = res.attributes.editorialArtwork || {};
+        const artwork = e.subscriptionHero || e.superHeroWide;
+        if (!artwork) return posterCard(res);
+        const subtitle = subtitleOf(res);
+        return heroCard({ badge: ((res.meta || {}).reason || {}).stringForDisplay, title: res.attributes.name, subtitle, artwork, link: linkFor(res), res });
+      });
+      return section('ed-hero-section', head, shelf('A', 1, cards));
+    }
+    const songs = items.filter((res) => res.type === 'songs');
+    if (songs.length === items.length) return section('ed-tracks-section', head, shelf('T', 4, songs.map((track) => trackLockup(track, songs))));
+    if (kind === 'MusicCircleCoverShelf' || items.every((res) => res.type === 'artists')) return section('', head, shelf('H', 1, items.map((res) => squareLockup(res))));
+    if (items.every((res) => VIDEO_TYPES.has(res.type))) return section('', head, shelf('C', 1, items.map(lockup)));
+    return section('', head, shelf('G', kind === 'MusicCoverGrid' ? 2 : 1, items.map(lockup)));
+  }
+
+  /* ---------- 为你推荐的 media-user-token：没有或被拒绝时在页面上提示填写 ---------- */
+  let tokenAsked = false;
+  function needToken(reason = '') {
+    model = null;
+    $('sections').replaceChildren();
+    showAlert('', '');
+    $('title').classList.remove('skeleton');
+    $('title').textContent = t('forYou.title');
+    document.title = `${t('forYou.title')} · am-hook`;
+    $('token-text').textContent = reason || t('forYou.tokenNeeded');
+    $('token-box').hidden = false;
+    // 第一次进入时直接打开填写对话框（与电台页相同），取消后留下页面上的提示与按钮
+    if (!tokenAsked) {
+      tokenAsked = true;
+      fillToken(reason);
+    }
+  }
+  async function fillToken(reason = '') {
+    if (await askToken({ reason }) && !signal.aborted) load();
+  }
+  $('token-edit').addEventListener('click', () => fillToken());
+  // token 被清除（填写对话框里的「清除」，或填入的 token 检验失败）：回到提示
+  signal.addEventListener('abort', onTokenChange((tail) => { if (!tail && page && page.kind === 'for-you') needToken(); }), { once: true });
+
   /** 385 砖块：386（contents[0]）与 394（自带 artwork 与链接），排成 B 型货架的宽幅卡片 */
   function brickShelf(element) {
     const cards = withAttrs(rel(element, 'children')).map((child) => {
@@ -589,7 +724,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     return VIDEO_TYPES.has(res.type) ? videoLockup(res, rank) : squareLockup(res, rank);
   }
 
-  /** 排行榜歌曲（官网 playlistTrackList）：封面、名次、标题与艺人、专辑、时长、「更多」，沿用歌单页 .pl-track 的排版 */
+  /**
+   * 排行榜歌曲（官网 playlistTrackList）：封面、名次、标题与艺人、专辑、时长、「更多」，沿用歌单页 .pl-track 的排版；
+   * 艺人的歌曲排行没有名次（rank 为 0），不留名次列
+   */
   function chartRow(track, queue, rank) {
     const a = track.attributes;
     const canPlay = playable(track);
@@ -612,7 +750,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
       : el('span', { className: 'track-album', textContent: a.albumName || '' });
     const more = actions.moreButton(targetOf(track, country, { albumHref, ...(canPlay ? { onPlay: () => playTrack(track, queue) } : {}) }));
     const row = el('div', { className: `track pl-track${canPlay ? '' : ' unavailable'}` }, cover,
-      el('span', { className: 'track-rank', textContent: rank.toLocaleString() }), main, albumCol,
+      rank ? el('span', { className: 'track-rank', textContent: rank.toLocaleString() }) : null, main, albumCol,
       el('span', { className: 'track-time', textContent: a.durationInMillis ? formatTime(a.durationInMillis / 1000) : '' }), more);
     if (canPlay) row.addEventListener('dblclick', (e) => { if (!e.target.closest('a, button')) playTrack(track, queue); });
     if (!rows.has(track.id)) rows.set(track.id, []);
@@ -629,7 +767,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   function renderGrid() {
     const { items, layout } = model.grid;
     gridSongs = items.filter((res) => res.type === 'songs');
-    gridNode = el('div', { className: layout === 'L' ? 'tracklist chart ed-chart-list' : `ed-grid grid-${layout}` },
+    gridNode = el('div', { className: layout === 'L' ? `tracklist${model.grid.ranked ? ' chart' : ''} ed-chart-list` : `ed-grid grid-${layout}` },
       ...items.map((res, i) => gridItem(res, layout, gridSongs, gridRank(i))));
     return section('ed-grid-section', gridNode);
   }
@@ -644,36 +782,50 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   /** 翻页请求的参数：与首页相同的封面占位与语言（next 地址只带 offset） */
   const pageParams = (l) => ({ l, 'art[url]': 'c,f', extend: 'editorialArtwork,plainEditorialNotes', 'omit[resource:artists]': 'autos' });
 
-  /** 网格滚到底部附近时取下一页（amp-api 的 next 地址，加上 /amp 前缀） */
+  /** 取网格的下一页（amp-api 的 next 地址，加上 /amp 前缀），追加到网格末尾；失败时自动翻页的网格停止翻页，按钮翻页的可再点一次重试 */
+  let moreBusy = false;
+  async function loadMore(button = null) {
+    if (moreBusy || !model.grid.next) return;
+    moreBusy = true;
+    const token = loadToken;
+    const sentinel = $('more');
+    if (button) { button.disabled = true; button.textContent = t('browse.loadMore'); }
+    try {
+      const l = await AmI18n.catalogLang(country);
+      const data = await amp(model.grid.next, { ...pageParams(l), ...(model.grid.pageParams || {}) });
+      if (token !== loadToken || signal.aborted) return;
+      // 排行榜的下一页仍是 charts 响应：results.<榜单>[0] 里的 data 与 next
+      const page = model.grid.chart ? ((data.results && data.results[model.grid.chart]) || [])[0] || {} : data;
+      const items = withAttrs(page.data || []);
+      model.grid.items.push(...items);
+      model.grid.next = page.next || '';
+      appendGrid(items);
+      sentinel.hidden = !model.grid.next;
+    } catch (err) {
+      if (token !== loadToken || signal.aborted) return;
+      toast(t('browse.failed', { msg: err.message }));
+      if (!button) { model.grid.next = ''; sentinel.hidden = true; }
+    } finally {
+      moreBusy = false;
+      if (button) { button.disabled = false; button.textContent = t('browse.showMore'); }
+    }
+  }
+
+  /** 有下一页时：manual 的网格显示「显示更多」按钮，其余滚到底部附近时自动取 */
   function watchMore() {
     moreObserver?.disconnect();
     const sentinel = $('more');
     sentinel.hidden = !(model && model.grid && model.grid.next);
     if (sentinel.hidden) return;
+    if (model.grid.manual) {
+      const button = el('button', { className: 'btn browse-more-btn', type: 'button', textContent: t('browse.showMore') });
+      button.addEventListener('click', () => loadMore(button));
+      sentinel.replaceChildren(button);
+      return;
+    }
     sentinel.textContent = t('browse.loadMore');
-    let busy = false;
-    moreObserver = new IntersectionObserver(async (entries) => {
-      if (busy || !entries.some((entry) => entry.isIntersecting) || !model.grid.next) return;
-      busy = true;
-      const token = loadToken;
-      try {
-        const l = await AmI18n.catalogLang(country);
-        const data = await amp(model.grid.next, { ...pageParams(l), ...(model.grid.pageParams || {}) });
-        if (token !== loadToken || signal.aborted) return;
-        // 排行榜的下一页仍是 charts 响应：results.<榜单>[0] 里的 data 与 next
-        const page = model.grid.chart ? ((data.results && data.results[model.grid.chart]) || [])[0] || {} : data;
-        const items = withAttrs(page.data || []);
-        model.grid.items.push(...items);
-        model.grid.next = page.next || '';
-        appendGrid(items);
-        sentinel.hidden = !model.grid.next;
-      } catch (err) {
-        if (token === loadToken) toast(t('browse.failed', { msg: err.message }));
-        model.grid.next = '';
-        sentinel.hidden = true;
-      } finally {
-        busy = false;
-      }
+    moreObserver = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) loadMore();
     }, { rootMargin: '600px 0px' });
     moreObserver.observe(sentinel);
   }
@@ -683,7 +835,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     const title = model ? model.title : '';
     $('title').classList.toggle('skeleton', !model);
     $('title').textContent = title || ' ';
-    document.title = title ? `${title} · Fantastic` : 'Fantastic';
+    const owner = model && model.owner;
+    $('owner').hidden = !owner;
+    if (owner) { $('owner').textContent = owner.name; $('owner').href = owner.href; }
+    document.title = title ? `${owner ? `${owner.name} · ` : ''}${title} · Fantastic` : 'Fantastic';
     $('notes').hidden = !(model && model.notes);
     $('notes').textContent = (model && model.notes) || '';
     const banner = $('banner');
@@ -738,7 +893,8 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   function renderBody() {
     rows = new Map();
     const sections = model.grid ? [renderGrid()] : model.charts ? renderCharts(model.charts)
-      : [model.mine && model.mine.length ? myStations(model.mine) : null, ...model.elements.map(renderElement)].filter(Boolean);
+      : model.recos ? model.recos.map(renderReco).filter(Boolean)
+        : [model.mine && model.mine.length ? myStations(model.mine) : null, ...model.elements.map(renderElement)].filter(Boolean);
     $('sections').replaceChildren(...sections);
     if (!sections.length) showAlert('info', () => t('browse.empty'));
     syncRows(player.current, !player.transport().paused);
@@ -749,10 +905,12 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     if (!page) return 'https://music.apple.com/';
     if (page.kind === 'new') return `https://music.apple.com/${country}/new`;
     if (page.kind === 'radio') return `https://music.apple.com/${country}/radio`;
+    if (page.kind === 'for-you') return `https://music.apple.com/${country}/home`;
     if (page.kind === 'charts') {
       const slug = page.chart ? `/${CHART_SLUGS[page.chart]}` : '';
       return `https://music.apple.com/${country}/new/top-charts${slug}${page.genre !== ALL_GENRES ? `?genreId=${page.genre}` : ''}`;
     }
+    if (page.kind === 'artist') return `https://music.apple.com/${country}/artist/${page.slug}/${page.id}/see-all?section=${page.section}`;
     return `https://music.apple.com/${country}/${page.kind}/${page.id}`;
   }
 
@@ -785,6 +943,21 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
         const layout = key === 'songs' ? 'L' : key === 'music-videos' ? 'C' : 'G';
         return { title, genres, grid: { items, next: chart.next || '', layout, chart: key, ranked: RANKED_CHARTS.has(key), pageParams: { 'include[songs]': 'artists', 'relate[songs]': 'albums' } } };
       }
+      case 'artist': {
+        // 官网的标题是「艺人名 + 区块」：区块标题取 with=attributes 返回的 attributes.title，艺人名与链接另取（官网 kde 同样补取 name、url）
+        const [data, owner] = await Promise.all([
+          amp(`/v1/catalog/${cc}/artists/${page.id}/view/${page.section}`, { ...ARTIST_SEE_ALL_PARAMS, l }),
+          amp(`/v1/catalog/${cc}/artists/${page.id}`, { 'fields[artists]': 'name,url', 'omit[resource]': 'autos', l }).catch(() => null),
+        ]);
+        const artist = owner && owner.data && owner.data[0];
+        const items = withAttrs(data.data || []);
+        const layout = page.section === 'top-songs' ? 'L' : items.length ? gridLayout(items) : 'G';
+        return {
+          title: (data.attributes && data.attributes.title) || '',
+          owner: artist && artist.attributes && artist.attributes.name ? { name: artist.attributes.name, href: pagePath(artist, cc) } : null,
+          grid: { items, next: data.next || '', layout, manual: true, ownWork: ARTIST_OWN_WORK.has(page.section), pageParams: ARTIST_SEE_ALL_PARAMS },
+        };
+      }
       case 'new': {
         const data = await amp(`/v1/editorial/${cc}/groupings`, { ...GROUPING_PARAMS, name: 'music', l });
         const grouping = (data.data || [])[0];
@@ -802,6 +975,15 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
         if (!grouping) throw new Error('empty response');
         const stations = [personal, ...recent.filter((r) => !personal || r.id !== personal.id)].filter(Boolean);
         return { title: t('nav.radio'), elements: groupingElements(grouping), mine: stations };
+      }
+      case 'for-you': {
+        if (page.id) {
+          // 「查看全部」：一个区块的全部内容（最多 100 项）排成网格
+          const rec = await recommendationSeeAll(page.id, { l, signal });
+          const items = withAttrs(rel(rec, 'contents'));
+          return { title: recoTitle(rec), grid: { items, next: '', layout: items.length ? gridLayout(items) : 'G' } };
+        }
+        return { title: t('forYou.title'), recos: await cachedRecommendations(l) };
       }
       case 'grouping': {
         const data = await amp(`/v1/editorial/${cc}/groupings/${page.id}`, { ...GROUPING_PARAMS, 'include[groupings]': 'curator', l });
@@ -847,6 +1029,14 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     if (!model) showAlert('info', () => t('browse.loading'));
     $('apple-link').href = appleUrl();
     try {
+      if (page.kind === 'for-you') {
+        // 为你推荐：没有 token 时不请求，提示填写；有 token 时地区与曲库语言按 token 所属账号的地区
+        if (!tokenTail()) { needToken(); return; }
+        $('token-box').hidden = true;
+        if (!model) showAlert('info', () => t('browse.loading'));
+        country = await accountStorefront({ signal });
+        $('apple-link').href = appleUrl();
+      }
       const l = await AmI18n.catalogLang(country);
       const next = await fetchModel(l);
       if (token !== loadToken || signal.aborted) return;
@@ -856,6 +1046,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
       renderBody();
     } catch (err) {
       if (token !== loadToken || signal.aborted) return;
+      if (err.name === 'TokenError') { needToken(t('station.tokenInvalid', { msg: err.message })); return; }
       showAlert('error', () => t('browse.failed', { msg: err.message }));
       if (!model) { $('title').classList.remove('skeleton'); $('title').textContent = ' '; }
     }
@@ -882,7 +1073,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   player.onChange(syncRows);
 
   /** 新发现与排行榜没有 ID，其余编辑页需要 */
-  const validPage = !!page && (page.kind === 'new' || page.kind === 'radio' || page.kind === 'charts' || !!page.id);
+  const validPage = !!page && (page.kind === 'new' || page.kind === 'radio' || page.kind === 'charts' || page.kind === 'for-you' || !!page.id);
 
   // 切换界面语言或曲库语言：标题、区块名由 amp-api 按语言返回，重新获取
   onLangChange(() => {
@@ -891,6 +1082,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     if (model && !model.grid) {
       if (page.kind === 'new') model.title = t('nav.new');
       if (page.kind === 'radio') model.title = t('nav.radio');
+      if (page.kind === 'for-you' && !page.id) model.title = t('forYou.title');
       if (page.kind === 'charts') model.title = t('charts.title');
       renderHeader();
     }

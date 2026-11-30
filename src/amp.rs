@@ -14,11 +14,12 @@
 //!   上游请求在独立任务中执行，浏览器中断后仍会完成并写入缓存，紧接着的相同请求直接命中。
 //! - 响应头 `Server-Timing` 标明缓存命中情况与上游耗时，可在浏览器开发者工具中查看。
 //!
-//! 电台（station）还需要用户的 media-user-token（wrapper-lite 没有这些接口），由页面经 `X-Media-User-Token` 请求头带来，
-//! 服务端只转发、不保存、不缓存（[`station_assets_handler`] 等）：
+//! 电台（station）与「为你推荐」还需要用户的 media-user-token（wrapper-lite 没有这些接口），由页面存进 HttpOnly cookie
+//! （脚本、测试也可以用 `X-Media-User-Token` 请求头），服务端只转发、不保存、不缓存（[`station_assets_handler`] 等）：
 //! - 个人 / 编辑电台（`playParams.format = tracks`）的接下来几首：`POST amp-api.music.apple.com/v1/me/stations/next-tracks/<id>`；
 //! - 直播电台与广播单集（`format = stream`）的 HLS 地址与 license 服务器：`GET amp-api.music.apple.com/v1/play/assets`；
-//! - 它们的 Widevine / PlayReady license：页面按 MusicKit 的格式构造请求体，由服务端带上两个 token 发往 Apple 的 license 服务器。
+//! - 它们的 Widevine / PlayReady license：页面按 MusicKit 的格式构造请求体，由服务端带上两个 token 发往 Apple 的 license 服务器；
+//! - 「为你推荐」（官网 /{cc}/home）：`GET amp-api.music.apple.com/v1/me/recommendations` 与各区块的 `…/<id>/view/see-all`。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +68,12 @@ const CATALOG_TTL: Duration = Duration::from_secs(300);
 const STOREFRONTS_TTL: Duration = Duration::from_secs(24 * 3600);
 /// 保活请求：响应很小，同时能验证 token 仍然有效
 const PING_PATH: &str = "/v1/storefronts/us";
+/// amp-api 拒绝 token（401/403）时，比这更新的 token 不再丢弃重抓：刚抓到的 token 也被拒，多半不是 token 的问题，
+/// 每个请求都重抓只会多打 music.apple.com
+const TOKEN_MIN_AGE: Duration = Duration::from_secs(30);
+/// 上游 429 后的冷却时间：首次 [`COOLDOWN_BASE`]，连续 429 时翻倍，不超过 [`COOLDOWN_MAX`]，另加 0–25% 抖动
+const COOLDOWN_BASE: Duration = Duration::from_secs(60);
+const COOLDOWN_MAX: Duration = Duration::from_secs(1800);
 /// 未开启保活时，后台检查 token 是否需要刷新的周期
 const TOKEN_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -82,15 +89,22 @@ pub struct Amp {
     user_client: Client,
     token: DeveloperToken,
     cache: ResponseCache,
+    /// 上游 429 后按主机暂停转发
+    cooldown: Cooldown,
     epoch: Instant,
     /// 最近一次 amp-api 请求（含保活）开始的时间（相对 `epoch` 的毫秒数），保活只在连接空闲时发送
     last_request_ms: AtomicU64,
 }
 
 impl Amp {
-    /// `cache_bytes` 为 0 时不缓存响应，但并发的相同请求仍只请求一次上游
-    pub fn new(cache_bytes: usize) -> Self {
-        let client = Client::builder()
+    /// `cache_bytes` 为 0 时不缓存响应，但并发的相同请求仍只请求一次上游。
+    /// `proxy`（已经过 [`parse_proxy`]）：所有发往 Apple 的请求（含抓取 developer token）都经它发出
+    pub fn new(cache_bytes: usize, proxy: Option<&str>) -> Self {
+        let with_proxy = |builder: reqwest::ClientBuilder| match proxy {
+            Some(url) => builder.proxy(reqwest::Proxy::all(url).expect("--amp-proxy is validated by parse_proxy")),
+            None => builder,
+        };
+        let client = with_proxy(Client::builder())
             .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
@@ -100,7 +114,7 @@ impl Amp {
             .http2_keep_alive_while_idle(true)
             .build()
             .expect("Failed to build amp-api HTTP client");
-        let user_client = Client::builder()
+        let user_client = with_proxy(Client::builder())
             .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -111,6 +125,7 @@ impl Amp {
             user_client,
             token: DeveloperToken::default(),
             cache: ResponseCache::new(cache_bytes),
+            cooldown: Cooldown::default(),
             epoch: Instant::now(),
             last_request_ms: AtomicU64::new(0),
         }
@@ -154,8 +169,13 @@ impl Amp {
         (lookup, pending.await)
     }
 
-    /// 带 developer token 请求 amp-api；token 失效（401/403）时重新获取一次
+    /// 带 developer token 请求 amp-api；token 失效（401/403）时重新获取一次（token 刚抓到不久时不重抓）。
+    /// 冷却期内（上游刚返回过 429）不请求上游，直接返回本地构造的 429
     async fn request(&self, url: &str, ttl: Duration) -> Result<Upstream, String> {
+        let host = host_of(url);
+        if let Some(wait) = self.cooldown.remaining(&host, Instant::now()) {
+            return Ok(Upstream::rate_limited(wait));
+        }
         let mut retried = false;
         loop {
             let token = self.token.get(&self.client).await.map_err(|e| format!("developer token unavailable: {e}"))?;
@@ -173,9 +193,12 @@ impl Amp {
                 .await
                 .map_err(|e| format!("amp-api request failed: {e}"))?;
             let status = response.status();
-            if matches!(status.as_u16(), 401 | 403) && !retried {
+            if status.as_u16() == 429 {
+                return Ok(self.throttled(&host));
+            }
+            self.cooldown.clear(&host, Instant::now());
+            if matches!(status.as_u16(), 401 | 403) && !retried && self.token.invalidate(&token, Instant::now()) {
                 info!(%status, "amp-api rejected the developer token, fetching a new one");
-                self.token.invalidate(&token);
                 retried = true;
                 continue;
             }
@@ -187,8 +210,17 @@ impl Amp {
                 expires_at: Instant::now() + ttl,
                 elapsed: started.elapsed(),
                 version,
+                retry_after: None,
             });
         }
+    }
+
+    /// 上游返回 429：Apple 按出口 IP 限流，换 token 无用，继续转发只会延长限流。进入冷却并返回本地构造的 429，
+    /// 上游响应体丢弃。amp-api 的 429 不带 `Retry-After`，冷却时间全由本地退避决定
+    fn throttled(&self, host: &str) -> Upstream {
+        let wait = self.cooldown.strike(host, Instant::now(), jitter());
+        warn!(host, cooldown = ?wait, "Apple returned HTTP 429, pausing requests to this host");
+        Upstream::rate_limited(wait)
     }
 }
 
@@ -205,6 +237,10 @@ impl Amp {
         body: Option<Bytes>,
         license: Option<bool>,
     ) -> Result<Upstream, String> {
+        let host = host_of(url);
+        if let Some(wait) = self.cooldown.remaining(&host, Instant::now()) {
+            return Ok(Upstream::rate_limited(wait));
+        }
         let token = self.token.get(&self.client).await.map_err(|e| format!("developer token unavailable: {e}"))?;
         let started = Instant::now();
         let mut request = self
@@ -227,6 +263,10 @@ impl Amp {
         }
         let response = request.send().await.map_err(|e| format!("Apple request failed: {e}"))?;
         let status = response.status();
+        if status.as_u16() == 429 {
+            return Ok(self.throttled(&host));
+        }
+        self.cooldown.clear(&host, Instant::now());
         let version = response.version();
         let body = response.bytes().await.map_err(|e| format!("failed to read Apple response: {e}"))?;
         Ok(Upstream {
@@ -235,6 +275,7 @@ impl Amp {
             expires_at: Instant::now(),
             elapsed: started.elapsed(),
             version,
+            retry_after: None,
         })
     }
 }
@@ -267,6 +308,39 @@ struct Upstream {
     expires_at: Instant,
     elapsed: Duration,
     version: reqwest::Version,
+    /// 本地构造的 429：还要等多久（写入 `Retry-After`）
+    retry_after: Option<Duration>,
+}
+
+impl Upstream {
+    /// 冷却期内代替上游返回的 429（不缓存）
+    fn rate_limited(wait: Duration) -> Self {
+        let secs = retry_after_secs(wait);
+        let body = json!({ "code": 1, "msg": format!("Apple rate limited this server; retry in {secs} s") });
+        Upstream {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: Bytes::from(body.to_string()),
+            expires_at: Instant::now(),
+            elapsed: Duration::ZERO,
+            version: reqwest::Version::HTTP_11,
+            retry_after: Some(wait),
+        }
+    }
+}
+
+fn retry_after_secs(wait: Duration) -> u64 {
+    wait.as_secs_f64().ceil().max(1.0) as u64
+}
+
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// [0, 1) 的随机数（每个 `RandomState` 的种子不同），用于退避抖动
+fn jitter() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let bits = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
 type Pending = Shared<BoxFuture<'static, Result<Arc<Upstream>, String>>>;
@@ -322,9 +396,80 @@ impl Drop for InflightGuard {
     }
 }
 
+/// 校验 `--amp-proxy`：`http://`、`https://`、`socks5://`、`socks5h://`（由代理解析域名）地址，可带 `user:pass@`。
+/// Apple 按出口 IP 限流，本机 IP 被限流时可换一个出口
+pub fn parse_proxy(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("Invalid --amp-proxy '{}': {e}", proxy_label(raw)))?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none_or(str::is_empty) {
+        return Err(format!(
+            "Invalid --amp-proxy '{}': expected http://, https://, socks5:// or socks5h://host:port",
+            proxy_label(raw)
+        ));
+    }
+    reqwest::Proxy::all(raw).map_err(|e| format!("Invalid --amp-proxy '{}': {e}", proxy_label(raw)))?;
+    Ok(raw.to_owned())
+}
+
+/// 代理地址去掉账号密码，供日志与启动信息显示
+pub fn proxy_label(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.as_str().trim_end_matches('/').to_owned()
+        }
+        Err(_) => "<invalid>".to_owned(),
+    }
+}
+
+/// 上游 429 后按主机暂停转发：冷却期内直接返回本地的 429，不再请求该主机。冷却期间仍在途的请求陆续返回 429 只算一次；
+/// 冷却结束后再遇到 429 时退避翻倍，收到非 429 响应后归零。
+/// 抖动避免冷却结束时所有浏览器按同一 `Retry-After` 同时重试。
+#[derive(Default)]
+struct Cooldown {
+    hosts: Mutex<HashMap<String, HostCooldown>>,
+}
+
+struct HostCooldown {
+    until: Instant,
+    strikes: u32,
+}
+
+impl Cooldown {
+    fn remaining(&self, host: &str, now: Instant) -> Option<Duration> {
+        let until = self.hosts.lock().unwrap().get(host)?.until;
+        (until > now).then(|| until - now)
+    }
+
+    /// 记一次 429，返回冷却时间；`jitter` 在 [0, 1)
+    fn strike(&self, host: &str, now: Instant, jitter: f64) -> Duration {
+        let mut hosts = self.hosts.lock().unwrap();
+        let entry = hosts.entry(host.to_owned()).or_insert(HostCooldown { until: now, strikes: 0 });
+        if entry.until > now {
+            return entry.until - now;
+        }
+        entry.strikes = (entry.strikes + 1).min(16);
+        let base = COOLDOWN_BASE.saturating_mul(1 << (entry.strikes - 1)).min(COOLDOWN_MAX);
+        let wait = base + base.mul_f64(jitter.clamp(0.0, 1.0) * 0.25);
+        entry.until = now + wait;
+        wait
+    }
+
+    /// 上游正常响应：冷却已结束时清除退避等级（冷却前发出、之后才返回的请求不算），并输出一行恢复日志
+    fn clear(&self, host: &str, now: Instant) {
+        let mut hosts = self.hosts.lock().unwrap();
+        if hosts.get(host).is_some_and(|e| e.until <= now) {
+            let strikes = hosts.remove(host).map_or(0, |e| e.strikes);
+            info!(host, strikes, "Apple is answering again, 429 cooldown over");
+        }
+    }
+}
+
 struct Token {
     value: Arc<str>,
     refresh_at: Instant,
+    fetched_at: Instant,
 }
 
 /// 缓存的 developer token。抓取过程持有锁，并发请求只会抓取一次；后台刷新期间请求继续使用旧 token。
@@ -370,15 +515,23 @@ impl DeveloperToken {
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let refresh_in = refresh_delay(&value, now_unix);
         info!(refresh_in = %format!("{} min", refresh_in.as_secs() / 60), "Fetched Apple Music web developer token");
-        *self.current.write().unwrap() = Some(Token { value: value.clone(), refresh_at: Instant::now() + refresh_in });
+        *self.current.write().unwrap() = Some(Token { value: value.clone(), refresh_at: Instant::now() + refresh_in, fetched_at: Instant::now() });
         Ok(value)
     }
 
-    /// 丢弃失效的 token；若缓存已被其他请求换成新 token 则保留
-    fn invalidate(&self, token: &str) {
+    /// 丢弃失效的 token，返回是否值得用新 token 重试：缓存已被其他请求换成新 token（或已丢弃）时为 true；
+    /// 被拒的正是缓存中的 token 时，只有抓到超过 [`TOKEN_MIN_AGE`] 才丢弃，否则保留并返回 false
+    fn invalidate(&self, token: &str, now: Instant) -> bool {
         let mut current = self.current.write().unwrap();
-        if current.as_ref().is_some_and(|t| &*t.value == token) {
-            *current = None;
+        match current.as_ref() {
+            Some(t) if &*t.value == token => {
+                if now.duration_since(t.fetched_at) < TOKEN_MIN_AGE {
+                    return false;
+                }
+                *current = None;
+                true
+            }
+            _ => true,
         }
     }
 }
@@ -552,7 +705,7 @@ fn valid_user_token(token: &str) -> bool {
 }
 
 /// 请求带来的 media-user-token：先取 cookie，没有时取 `X-Media-User-Token` 请求头；缺失或含非法字符时为 None
-fn user_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn user_token(headers: &HeaderMap) -> Option<&str> {
     let cookie = headers
         .get_all(COOKIE)
         .iter()
@@ -612,7 +765,9 @@ pub async fn station_token_handler(headers: HeaderMap, body: Bytes) -> Response<
     if !valid_user_token(token) {
         return error(StatusCode::BAD_REQUEST, "Invalid media-user-token");
     }
-    token_response(&[token_cookie(token, USER_TOKEN_MAX_AGE, https_request(&headers))])
+    // 只记录 token 的短标签（见 log::user_tag），便于把之后的请求日志对应到这次设置
+    let response = token_response(&[token_cookie(token, USER_TOKEN_MAX_AGE, https_request(&headers))]);
+    log::note(response, format!("set user {}", log::user_tag(token)))
 }
 
 /// `DELETE /station/token`：清除 cookie（两种名称都清；HTTP 下浏览器会忽略带 Secure 的那条，本来也不存在）
@@ -620,7 +775,11 @@ pub async fn station_token_clear_handler(headers: HeaderMap) -> Response<Body> {
     if !same_origin(&headers) {
         return error(StatusCode::FORBIDDEN, "Cross-site request");
     }
-    token_response(&[token_cookie("", 0, false), token_cookie("", 0, true)])
+    let response = token_response(&[token_cookie("", 0, false), token_cookie("", 0, true)]);
+    match user_token(&headers) {
+        Some(token) => log::note(response, format!("cleared user {}", log::user_tag(token))),
+        None => log::note(response, "cleared"),
+    }
 }
 
 /// 电台 ID：编辑 / 直播电台为 `ra.<数字>`，个人电台为 `ra.u-<…>` 等
@@ -657,7 +816,7 @@ async fn forward_user(
         .header("server-timing", format!("upstream;dur={:.1}", upstream.elapsed.as_secs_f64() * 1000.0))
         .body(Body::from(upstream.body))
         .unwrap();
-    log::note(response, note)
+    log::note(with_retry_after(response, upstream.retry_after), note)
 }
 
 /// `GET /station/assets?<playParams>` → `amp-api.music.apple.com/v1/play/assets?<playParams>`：
@@ -720,6 +879,43 @@ pub async fn station_recent_handler(State(state): State<Arc<AppState>>, headers:
         return error(StatusCode::BAD_REQUEST, "Query too long");
     }
     let url = api_url_at(USER_API_ORIGIN, "/v1/me/recent/radio-stations", query);
+    forward_user(&state, reqwest::Method::GET, url, token, None, None).await
+}
+
+/// 「为你推荐」的推荐 ID（`personal-recommendation` 资源，形如 `7-2Tqlz47h9yro`）
+pub fn valid_recommendation_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// `GET /station/recommendations?<query>` → `amp-api.music.apple.com/v1/me/recommendations`：
+/// 「为你推荐」（官网 /{cc}/home 的 ListenNowPageIntent，`name=listen-now`），内容随账号而定
+pub async fn station_recommendations_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, uri: Uri) -> Response<Body> {
+    let Some(token) = user_token(&headers) else { return missing_user_token() };
+    let query = uri.query().unwrap_or_default();
+    if query.len() > MAX_QUERY_LEN {
+        return error(StatusCode::BAD_REQUEST, "Query too long");
+    }
+    let url = api_url_at(USER_API_ORIGIN, "/v1/me/recommendations", query);
+    forward_user(&state, reqwest::Method::GET, url, token, None, None).await
+}
+
+/// `GET /station/recommendations/<id>/see-all?<query>` → `amp-api.music.apple.com/v1/me/recommendations/<id>/view/see-all`：
+/// 「为你推荐」区块的「查看全部」（官网 ListenNowSeeAllPageIntent）
+pub async fn station_recommendation_see_all_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response<Body> {
+    let Some(token) = user_token(&headers) else { return missing_user_token() };
+    if !valid_recommendation_id(&id) {
+        return error(StatusCode::BAD_REQUEST, "Invalid recommendation id");
+    }
+    let query = uri.query().unwrap_or_default();
+    if query.len() > MAX_QUERY_LEN {
+        return error(StatusCode::BAD_REQUEST, "Query too long");
+    }
+    let url = api_url_at(USER_API_ORIGIN, &format!("/v1/me/recommendations/{id}/view/see-all"), query);
     forward_user(&state, reqwest::Method::GET, url, token, None, None).await
 }
 
@@ -807,7 +1003,36 @@ async fn forward(state: &AppState, url: String, ttl: Duration) -> Response<Body>
         .header("server-timing", timing)
         .body(Body::from(upstream.body.clone()))
         .unwrap();
-    log::note(response, note)
+    log::note(with_retry_after(response, upstream.retry_after), note)
+}
+
+fn with_retry_after(mut response: Response<Body>, wait: Option<Duration>) -> Response<Body> {
+    if let Some(wait) = wait {
+        response.headers_mut().insert(axum::http::header::RETRY_AFTER, retry_after_secs(wait).into());
+    }
+    response
+}
+
+/// `GET /amp/health`：负载均衡的健康检查。developer token 已就绪且目录接口不在 429 冷却中时 200，否则 503
+/// （`cooldown` 为冷却剩余秒数）。只读状态，不请求 Apple
+pub async fn health_handler(State(state): State<Arc<AppState>>) -> Response<Body> {
+    let amp = &state.amp;
+    let token = amp.token.cached().is_some();
+    let cooldown = amp.cooldown.remaining(&host_of(API_ORIGIN), Instant::now());
+    let ok = token && cooldown.is_none();
+    let body = json!({
+        "ok": ok,
+        "token": token,
+        "cooldown": cooldown.map_or(0, retry_after_secs),
+        "proxy": state.config.amp_proxy.is_some(),
+    });
+    let response = Response::builder()
+        .status(if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE })
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    with_retry_after(response, cooldown)
 }
 
 /// amp-api 错误响应 `{"errors":[{"title","detail"}]}` 的首条说明，供请求日志输出
@@ -815,7 +1040,8 @@ fn api_error_summary(body: &[u8]) -> String {
     let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     let first = value.pointer("/errors/0");
     let field = |key| first.and_then(|e| e.get(key)).and_then(serde_json::Value::as_str);
-    field("detail").or_else(|| field("title")).unwrap_or_default().to_owned()
+    let msg = value.get("msg").and_then(serde_json::Value::as_str);
+    field("detail").or_else(|| field("title")).or(msg).unwrap_or_default().to_owned()
 }
 
 fn error(status: StatusCode, msg: &str) -> Response<Body> {
@@ -917,6 +1143,11 @@ mod tests {
         assert!(!valid_station_id("ra."));
         assert!(!valid_station_id("pl.123"));
         assert!(!valid_station_id("ra.1/../x"));
+        assert!(valid_recommendation_id("7-2Tqlz47h9yro"));
+        assert!(valid_recommendation_id("19-5PhiYeah6j7F6y52tWymLI"));
+        assert!(!valid_recommendation_id(""));
+        assert!(!valid_recommendation_id("7-2/../x"));
+        assert!(!valid_recommendation_id("a b"));
         assert!(valid_license_url("https://play.itunes.apple.com/WebObjects/MZPlay.woa/web/radio/versions/1/license"));
         assert!(valid_license_url("https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"));
         assert!(valid_license_url("https://play.music.apple.com/v1/radio/streaming-key-delivery"));
@@ -955,6 +1186,7 @@ mod tests {
             expires_at: Instant::now() + ttl,
             elapsed: Duration::ZERO,
             version: reqwest::Version::HTTP_2,
+            retry_after: None,
         })
     }
 
@@ -978,5 +1210,117 @@ mod tests {
         let disabled = ResponseCache::new(0);
         disabled.put("a", upstream(StatusCode::OK, b"1", CATALOG_TTL));
         assert!(disabled.get("a").is_none());
+    }
+
+    #[test]
+    fn cooldown_backoff() {
+        let cd = Cooldown::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(cd.remaining("a", t0), None);
+        assert_eq!(cd.strike("a", t0, 0.0), s(60));
+        assert_eq!(cd.remaining("a", t0 + s(2)), Some(s(58)));
+        assert_eq!(cd.remaining("b", t0), None, "per host");
+        // 冷却期内在途请求返回的 429 不再加码
+        assert_eq!(cd.strike("a", t0 + s(1), 0.0), s(59));
+        // 冷却结束后再次 429：翻倍，抖动最多 +25%
+        assert_eq!(cd.strike("a", t0 + s(60), 0.0), s(120));
+        assert_eq!(cd.strike("a", t0 + s(180), 0.999_999).as_secs(), 299);
+        // 一直 429 时封顶 COOLDOWN_MAX
+        let mut now = t0 + s(480);
+        for _ in 0..10 {
+            now += cd.strike("a", now, 0.0);
+        }
+        assert_eq!(cd.strike("a", now, 0.0), COOLDOWN_MAX);
+        // 冷却期内的正常响应（冷却前发出的请求）不清除；冷却结束后的正常响应清除退避等级
+        cd.clear("a", now + s(1));
+        assert!(cd.remaining("a", now + s(1)).is_some());
+        let after = now + COOLDOWN_MAX;
+        cd.clear("a", after);
+        assert_eq!(cd.strike("a", after, 0.0), s(60));
+        let j = jitter();
+        assert!((0.0..1.0).contains(&j));
+    }
+
+    /// 上游 429 → 本地 429 + Retry-After，冷却期内的请求不到达上游
+    #[tokio::test]
+    async fn upstream_429_pauses_forwarding() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Response::builder().status(429).body(Body::from("{}")).unwrap() }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/catalog/us/songs/1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let amp = Amp::new(0, None);
+        *amp.token.current.write().unwrap() =
+            Some(Token { value: "t".into(), refresh_at: Instant::now() + TOKEN_TTL, fetched_at: Instant::now() });
+        for _ in 0..3 {
+            let up = amp.request(&url, CATALOG_TTL).await.unwrap();
+            assert_eq!(up.status, StatusCode::TOO_MANY_REQUESTS);
+            let wait = up.retry_after.unwrap();
+            assert!(wait > Duration::from_secs(58) && wait <= Duration::from_secs(75), "{wait:?}");
+            assert!(api_error_summary(&up.body).contains("retry in"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_parse_proxy() {
+        for ok in ["http://127.0.0.1:8080", "https://p.example:443", "socks5://u:p@10.0.0.1:1080", "socks5h://p.example:1080"] {
+            assert_eq!(parse_proxy(ok).unwrap(), ok);
+        }
+        for bad in ["ftp://p.example:21", "p.example:8080", "socks4://p.example:1080", "direct", ""] {
+            assert!(parse_proxy(bad).is_err(), "{bad}");
+        }
+        // 报错与日志里不出现账号密码
+        assert_eq!(proxy_label("socks5://user:secret@10.0.0.1:1080"), "socks5://10.0.0.1:1080");
+        assert!(!parse_proxy("ftp://user:secret@p.example").unwrap_err().contains("secret"));
+    }
+
+    /// 请求确实经代理发出：假的 HTTP 代理收到绝对地址的请求
+    #[tokio::test]
+    async fn requests_go_through_proxy() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let proxy = axum::Router::new().fallback(move |uri: Uri| {
+            log.lock().unwrap().push(uri.to_string());
+            async { "{}" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+
+        let amp = Amp::new(0, Some(&proxy_url));
+        *amp.token.current.write().unwrap() =
+            Some(Token { value: "t".into(), refresh_at: Instant::now() + TOKEN_TTL, fetched_at: Instant::now() });
+        let up = amp.request("http://amp-api.invalid/v1/storefronts/us", CATALOG_TTL).await.unwrap();
+        assert_eq!(up.status, StatusCode::OK);
+        assert_eq!(*seen.lock().unwrap(), ["http://amp-api.invalid/v1/storefronts/us"]);
+    }
+
+    #[test]
+    fn token_invalidate_min_age() {
+        let token = DeveloperToken::default();
+        let t0 = Instant::now();
+        let set = |value: &str| {
+            *token.current.write().unwrap() =
+                Some(Token { value: value.into(), refresh_at: t0 + TOKEN_TTL, fetched_at: t0 });
+        };
+        set("old");
+        // 刚抓到的 token 被拒：不丢弃、不重试
+        assert!(!token.invalidate("old", t0 + Duration::from_secs(1)));
+        assert_eq!(token.cached().as_deref(), Some("old"));
+        // 抓到已有一阵：丢弃并重试
+        assert!(token.invalidate("old", t0 + TOKEN_MIN_AGE));
+        assert!(token.cached().is_none());
+        // 已被其他请求换成新 token：保留新 token，用它重试
+        set("new");
+        assert!(token.invalidate("old", t0));
+        assert_eq!(token.cached().as_deref(), Some("new"));
     }
 }

@@ -8,7 +8,7 @@
 //   否则页面默认由浏览器直连用户自己的 wrapper-lite（见 web/wrapper.js）。实例之间不共享状态，不限速、不限并发。
 
 /** Fantastic 版本，交给页面显示（host.js 的 version）；须与 Cargo.toml 一致，tests/local_wrapper.rs 会比对 */
-export const VERSION = '0.7.1';
+export const VERSION = '0.7.2';
 
 const WEB_ORIGIN = 'https://music.apple.com';
 const API_ORIGIN = 'https://amp-api-edge.music.apple.com';
@@ -40,10 +40,10 @@ const SITE_PAGE_RE = new RegExp(
   '^https:/{1,2}music\\.apple\\.com/[a-z]{2}/(?:'
     + 'song/[^/]+/[0-9]+|music-video/[^/]+/[0-9]+|(?:post|album|artist|curator)/(?:[^/]+/)?[0-9]+'
     + '|playlist/(?:[^/]+/)?pl\\.[0-9A-Za-z_-]+|(?:room|multi-room|grouping)/[0-9]+|station/(?:[^/]+/)?ra\\.[0-9A-Za-z._-]+)(?:/|$)'
-    + `|^https:/{1,2}music\\.apple\\.com/[a-z]{2}/(?:new(?:/top-charts(?:/(?:${CHART_KINDS}))?)?|radio)/?$`,
+    + `|^https:/{1,2}music\\.apple\\.com/[a-z]{2}/(?:new(?:/top-charts(?:/(?:${CHART_KINDS}))?)?|radio|home)/?$`,
 );
 const LOCAL_PAGE_RE = new RegExp(
-  `^(?:settings|radio|new(?:/top-charts(?:/(?:${CHART_KINDS}))?)?`
+  `^(?:settings|radio|home(?:/see-all/[0-9A-Za-z._-]{1,128})?|new(?:/top-charts(?:/(?:${CHART_KINDS}))?)?`
     + '|library(?:/(?:recently-added|albums|songs|music-videos|all-playlists|favorite-songs|artists(?:/[^/]+)?'
     + '|playlist/p\\.[0-9A-Za-z_-]+|playlist-folder/f\\.[0-9A-Za-z_-]+))?)/?$',
 );
@@ -180,6 +180,49 @@ async function developerToken(platform, rejected) {
 /** 测试用：清空实例内存中的 token */
 export function resetTokenCache() {
   cachedToken = null;
+  cooldowns.clear();
+}
+
+/* ---------- 上游 429 后的冷却（同 src/amp.rs 的 Cooldown） ---------- */
+
+// Apple 按出口 IP 限流，换 token 无用，继续转发只会延长限流：冷却期内不再请求该主机，直接返回本地构造的 429。
+// 首次 1 分钟，冷却结束后再遇到 429 时翻倍（上限 30 分钟），另加 0–25% 抖动（amp-api 的 429 不带 Retry-After）；
+// 收到非 429 响应后归零。状态只在实例内存里（各实例的出口 IP 本来也可能不同）
+const COOLDOWN_BASE = 60_000;
+const COOLDOWN_MAX = 1_800_000;
+const cooldowns = new Map(); // host → { until, strikes }
+
+function cooldownRemaining(host, now = Date.now()) {
+  const entry = cooldowns.get(host);
+  return entry && entry.until > now ? entry.until - now : 0;
+}
+
+/** 记一次 429，返回冷却毫秒数；冷却期内在途请求返回的 429 不再加码 */
+export function cooldownStrike(host, now = Date.now(), jitter = Math.random()) {
+  const entry = cooldowns.get(host) ?? { until: now, strikes: 0 };
+  cooldowns.set(host, entry);
+  if (entry.until > now) return entry.until - now;
+  entry.strikes = Math.min(entry.strikes + 1, 16);
+  const base = Math.min(COOLDOWN_BASE * 2 ** (entry.strikes - 1), COOLDOWN_MAX);
+  const wait = Math.round(base * (1 + Math.min(Math.max(jitter, 0), 1) * 0.25));
+  entry.until = now + wait;
+  return wait;
+}
+
+function cooldownClear(host, now = Date.now()) {
+  const entry = cooldowns.get(host);
+  if (entry && entry.until <= now) cooldowns.delete(host);
+}
+
+function rateLimited(waitMs) {
+  const secs = Math.max(1, Math.ceil(waitMs / 1000));
+  return json(429, { code: 1, msg: `Apple rate limited this server; retry in ${secs} s` }, { ...NO_STORE, 'retry-after': String(secs) });
+}
+
+/** 上游返回 429：进入冷却，丢弃上游响应体，返回本地的 429 */
+async function throttled(host, upstream) {
+  await upstream.arrayBuffer().catch(() => {});
+  return rateLimited(cooldownStrike(host));
 }
 
 /* ---------- amp-api 代理 ---------- */
@@ -191,6 +234,9 @@ export function validCatalogPath(path) {
 
 /** 带 developer token 请求 amp-api；token 失效（401/403）时重新获取一次。原样返回状态码与 JSON */
 async function amp(url, ttl, platform) {
+  const host = new URL(url).host;
+  const wait = cooldownRemaining(host);
+  if (wait > 0) return rateLimited(wait);
   let rejected;
   let upstream;
   let elapsed;
@@ -210,6 +256,8 @@ async function amp(url, ttl, platform) {
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT),
       });
       elapsed = Date.now() - started;
+      if (upstream.status === 429) return throttled(host, upstream);
+      cooldownClear(host);
       if ((upstream.status === 401 || upstream.status === 403) && rejected === undefined) {
         await upstream.arrayBuffer().catch(() => {});
         rejected = token;
@@ -238,6 +286,13 @@ function ampRoute(path, search, platform) {
   const query = search.replace(/^\?/, '');
   if (query.length > MAX_QUERY_LEN) return fail(400, 'Query too long');
   const suffix = query ? `?${query}` : '';
+  // 健康检查（同 src/amp.rs 的 health_handler）：只读实例内存里的状态，不请求 Apple
+  if (path === '/amp/health') {
+    const cooldown = cooldownRemaining(new URL(API_ORIGIN).host);
+    const ok = cachedToken !== null && cooldown === 0;
+    const body = { ok, token: cachedToken !== null, cooldown: Math.ceil(cooldown / 1000), proxy: false };
+    return json(ok ? 200 : 503, body, cooldown ? { ...NO_STORE, 'retry-after': String(Math.ceil(cooldown / 1000)) } : NO_STORE);
+  }
   if (path === '/amp/v1/storefronts') return amp(`${API_ORIGIN}/v1/storefronts${suffix}`, STOREFRONTS_TTL, platform);
   // 搜索页「类别浏览」（name=search-landing）：只开放地区根路径，同 src/amp.rs 的 recommendations_handler
   const reco = /^\/amp\/v1\/recommendations\/([^/]+)$/.exec(path);
@@ -303,6 +358,11 @@ export function validStationId(id) {
   return id.length > 3 && id.length <= 128 && /^ra\.[0-9A-Za-z._-]+$/.test(id);
 }
 
+/** 「为你推荐」的推荐 ID（personal-recommendation，形如 7-2Tqlz47h9yro；同 src/amp.rs 的 valid_recommendation_id） */
+export function validRecommendationId(id) {
+  return id.length > 0 && id.length <= 128 && /^[0-9A-Za-z._-]+$/.test(id);
+}
+
 /** MusicKit 认识的几种 license 接口 */
 const LICENSE_PATHS = [
   '/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense',
@@ -326,6 +386,9 @@ export function validLicenseUrl(raw) {
  * 401 / 403 多半是 media-user-token 失效，不换 developer token 重试；不跟随重定向，token 不会被带到别处
  */
 async function userRequest(platform, url, user, { method = 'GET', body, license } = {}) {
+  const host = new URL(url).host;
+  const wait = cooldownRemaining(host);
+  if (wait > 0) return rateLimited(wait);
   try {
     const token = await developerToken(platform).catch((error) => {
       throw new Error(`developer token unavailable: ${error.message}`);
@@ -341,6 +404,8 @@ async function userRequest(platform, url, user, { method = 'GET', body, license 
     const started = Date.now();
     const upstream = await fetch(url, { method, headers, body, redirect: 'manual', signal: AbortSignal.timeout(UPSTREAM_TIMEOUT) });
     const elapsed = Date.now() - started;
+    if (upstream.status === 429) return throttled(host, upstream);
+    cooldownClear(host);
     const text = await upstream.arrayBuffer();
     const bodyless = [204, 205, 304].includes(upstream.status);
     return new Response(bodyless ? null : text, {
@@ -377,6 +442,15 @@ function stationRoute(method, path, url, request, platform) {
   } else if (method === 'GET' && path === '/station/recent') {
     if (query.length > MAX_QUERY_LEN) return fail(400, 'Query too long');
     handler = (user) => userRequest(platform, `${USER_API_ORIGIN}/v1/me/recent/radio-stations${query ? `?${query}` : ''}`, user);
+  } else if (method === 'GET' && path === '/station/recommendations') {
+    // 「为你推荐」（官网 /{cc}/home）
+    if (query.length > MAX_QUERY_LEN) return fail(400, 'Query too long');
+    handler = (user) => userRequest(platform, `${USER_API_ORIGIN}/v1/me/recommendations${query ? `?${query}` : ''}`, user);
+  } else if (method === 'GET' && (match = /^\/station\/recommendations\/([^/]+)\/see-all$/.exec(path))) {
+    const id = decode(match[1]);
+    if (id === null || !validRecommendationId(id)) return fail(400, 'Invalid recommendation id');
+    if (query.length > MAX_QUERY_LEN) return fail(400, 'Query too long');
+    handler = (user) => userRequest(platform, `${USER_API_ORIGIN}/v1/me/recommendations/${id}/view/see-all${query ? `?${query}` : ''}`, user);
   } else if (method === 'GET' && (match = /^\/station\/catalog\/(.+)$/.exec(path))) {
     const rest = decode(match[1]);
     if (rest === null || !validCatalogPath(rest)) return fail(400, 'Invalid catalog path');

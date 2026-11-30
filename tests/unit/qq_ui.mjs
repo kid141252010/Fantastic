@@ -163,6 +163,7 @@ test('QQ homepage recognizes pasted official links, labels their kinds and navig
   const window = { FANTASTIC_HOST: { qqEnabled: true }, AmI18n: { t: (key) => key, onSettingsChange: () => () => {} } };
   const mountHome = runInNewContext(`${source}\nmount`, {
     window, document: browserDocument, qq: { ...qq, enabled: () => true }, ncm: { enabled: () => false }, URL,
+    forYouBrick: () => Object.assign(document.createElement('a'), { refresh() {} }),
     location: new URL('https://am.test/?source=qq'), localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     createActions: () => ({}), createResults: () => ({ close() {}, run() { assert.fail('pasted QQ links must navigate directly'); } }),
     addEventListener() {}, ResizeObserver: class { observe() {} disconnect() {} },
