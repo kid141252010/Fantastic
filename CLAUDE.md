@@ -22,8 +22,8 @@ Apple Music 网页播放器与下载器：Rust 小服务端（或一个 serverle
 
 | 症状 | 先看 |
 |---|---|
-| 资源 404、模块加载失败、改了前端不生效 | `src/assets.rs` 的 `ASSETS`（文件要登记）；前端改动要**重新编译并重启**二进制（`include_bytes!`），`cargo test -p am-hook --lib assets` |
-| 服务端日志看不懂 / 想看静态资源请求 | `src/log.rs`（`describe` 分类）；`RUST_LOG=am_hook=debug` |
+| 资源 404、模块加载失败、改了前端不生效 | `src/assets.rs` 的 `ASSETS`（文件要登记）；前端改动要**重新编译并重启**二进制（`include_bytes!`），`cargo test -p fantastic --lib assets` |
+| 服务端日志看不懂 / 想看静态资源请求 | `src/log.rs`（`describe` 分类）；`RUST_LOG=fantastic=debug` |
 | 选错音质 / 播放模式 | `web/player/player.js` 顶部：`detectModes`、`pickPlayable`、`rankVariant`；用户设置在 `prefs.mjs` 的 `playback` |
 | 播放卡顿、缓冲、跳转 | `player.js` 的 `MseEngine`（`AHEAD_SECONDS` 等常量在文件头）；PCM 路径 `PcmEngine`；重试 `scheduleRetry` |
 | 歌曲解密失败 / 杂音 | `web/decrypt/decrypt.js`（m3u8、预取密钥 vs `/key` 模板）→ `handlers.rs::key_handler` → `wrapper.rs`；解密本体 `crates/am-mp4` |
@@ -34,6 +34,7 @@ Apple Music 网页播放器与下载器：Rust 小服务端（或一个 serverle
 | AutoMix / 交叉淡化 | 规划 `web/player/automix.js`（纯函数，`tests/unit/automix.cjs`），执行 `player.js` 的 `Mixer`/`Voice` |
 | MV 播放 / 下载 / 字幕 | `web/mv/engine.mjs`、`mv/hls.mjs`、`mv/captions.mjs`；Worker `media/`；Rust `crates/am-media`；服务端 `/parse/mv*` |
 | 电台 / 广播 | `web/station.mjs`（token、license 格式）、`mv/radio.mjs`（HLS）、`views/station.mjs`；服务端 `amp.rs` 的 `station_*` |
+| 为你推荐（`/home`，官网主页）空白 / 一直提示 token | `web/views/browse.mjs` 的 `for-you`（`renderReco`、`posterCard`、`needToken`）、`station.mjs` 的 `recommendations`；入口砖块 `views/categories.mjs` 的 `forYouBrick`；服务端 `amp.rs::station_recommendations_handler` |
 | 曲库页面空白、搜索无结果 | `amp.rs`（developer token 抓取、缓存）或 `serverless/core.mjs`；页面 `web/views/<页面>.mjs`；公共请求 `web/amp.mjs` |
 | 首页类别浏览空白 / 砖块链接不对 | `web/views/categories.mjs`（`recommendations/{cc}?name=search-landing`）、`views/links.mjs` 的 `resolveLink`；服务端 `amp.rs::recommendations_handler` |
 | 歌词 | `web/lyrics/panel.mjs`（接播放器）、`ttml.mjs`、`fonts.mjs`；服务端 `handlers.rs::lyrics_handler` |
@@ -76,4 +77,4 @@ node tests/run.mjs ui [过滤]                             # Playwright + Chrome
 node tests/run.mjs live [过滤]                           # AM_HOOK_URL 指向运行中的 am-hook
 ```
 
-前端改动至少跑 `cargo test -p am-hook --lib assets` 与相关的 `ui` 测试；行为改动在真实页面上验证（启动二进制、用 Playwright 打开页面）。
+前端改动至少跑 `cargo test -p fantastic --lib assets` 与相关的 `ui` 测试；行为改动在真实页面上验证（启动二进制、用 Playwright 打开页面）。

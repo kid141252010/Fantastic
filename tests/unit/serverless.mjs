@@ -12,8 +12,8 @@ import { fileURLToPath } from 'node:url';
 import vercel from '../../api/handler.mjs';
 import worker from '../../serverless/cloudflare.mjs';
 import {
-  extractScriptPath, extractToken, handle, isAppleHttps, isPagePath, refreshDelay, resetTokenCache, SECURITY_HEADERS, validCatalogPath,
-  validLicenseUrl, validStationId, VERSION, withSecurityHeaders, wrapperConfig,
+  cooldownStrike, extractScriptPath, extractToken, handle, isAppleHttps, isPagePath, refreshDelay, resetTokenCache, SECURITY_HEADERS, validCatalogPath,
+  validLicenseUrl, validRecommendationId, validStationId, VERSION, withSecurityHeaders, wrapperConfig,
 } from '../../serverless/core.mjs';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -88,7 +88,7 @@ test('path checks match src/amp.rs, src/state.rs and src/links.rs', () => {
     '/https://music.163.com/song?id=347230', '/https:/music.163.com/album?id=347230&foo=bar', '/ncm-artist/347230',
     '/https:/y.qq.com/n/ryqq/mv/v/123/', '/https://y.qq.com/n/ryqq/playlist/123',
     '/radio', '/https://music.apple.com/cn/radio', '/https://music.apple.com/us/station/apple-music-1/ra.978194965',
-    '/https://music.apple.com/cn/station/ra.686227433',
+    '/https://music.apple.com/cn/station/ra.686227433', '/home', '/home/', '/home/see-all/7-2Tqlz47h9yro', '/https://music.apple.com/cn/home',
     '/https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV', '/https://y.qq.com/n/ryqq/songDetail/123/', '/https://y.qq.com/n/ryqq/singer/0025NhlN2yWrP4', '/https://y.qq.com/n/ryqq/albumDetail/000MkMni19ClKG',
   ]) assert(isPagePath(page), page);
   for (const other of [
@@ -100,10 +100,13 @@ test('path checks match src/amp.rs, src/state.rs and src/links.rs', () => {
     '/https://y.qq.com/n/ryqq/songDetail/', '/https://y.qq.com/n/ryqq/songDetail/123//', '/https://y.qq.com/n/ryqq/songDetail/../bad', '/https://y.qq.com/n/ryqq/songDetail/123/play', '/qq/song/123',
     '/https://y.qq.com/n/ryqq/singer/', '/https://y.qq.com/n/ryqq/singer/123//', '/https://y.qq.com/n/ryqq/singer/../bad', '/https://y.qq.com/n/ryqq/albumDetail/', '/https://y.qq.com/n/ryqq/albumDetail/123//', '/https://y.qq.com/n/ryqq/albumDetail/../bad',
     '/https://music.163.com/song?id=0', '/https://music.163.com/song?foo=1&id=347230', '/https://music.163.com/song', '/ncm-song/0',
+    '/home/x', '/home/see-all/', '/https://music.apple.com/cn/home/x',
   ]) assert(!isPagePath(other), other);
 
   for (const ok of ['ra.978194965', 'ra.u-5e1a0b_x']) assert(validStationId(ok), ok);
   for (const bad of ['ra.', 'pl.123', 'ra.1/../x']) assert(!validStationId(bad), bad);
+  for (const ok of ['7-2Tqlz47h9yro', '19-5PhiYeah6j7F6y52tWymLI']) assert(validRecommendationId(ok), ok);
+  for (const bad of ['', '7-2/../x', 'a b']) assert(!validRecommendationId(bad), bad);
   assert(validLicenseUrl('https://play.itunes.apple.com/WebObjects/MZPlay.woa/web/radio/versions/1/license'));
   for (const bad of ['https://example.com/v1/radio/streaming-key-delivery', 'http://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense',
     'https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/other']) assert(!validLicenseUrl(bad), bad);
@@ -165,6 +168,11 @@ test('station endpoints relay the media-user-token without caching', async () =>
   assert.equal((await send('/station/catalog/us/a..b')).status, 400);
   assert.equal((await send('/station/recent?limit=30')).status, 200);
   assert.equal(calls.at(-1).url, 'https://amp-api.music.apple.com/v1/me/recent/radio-stations?limit=30');
+  assert.equal((await send('/station/recommendations?name=listen-now&platform=web')).status, 200);
+  assert.equal(calls.at(-1).url, 'https://amp-api.music.apple.com/v1/me/recommendations?name=listen-now&platform=web');
+  assert.equal((await send('/station/recommendations/7-2Tqlz47h9yro/see-all?platform=web')).status, 200);
+  assert.equal(calls.at(-1).url, 'https://amp-api.music.apple.com/v1/me/recommendations/7-2Tqlz47h9yro/view/see-all?platform=web');
+  assert.equal((await send('/station/recommendations/a%20b/see-all')).status, 400);
 
   const licenseUrl = 'https://play.itunes.apple.com/WebObjects/MZPlay.woa/web/radio/versions/1/license';
   const body = { adamId: 'ra.978194965', challenge: 'AAAA', uri: 'data:;base64,AA==', 'key-system': 'com.widevine.alpha' };
@@ -270,6 +278,42 @@ test('amp proxy rejects bad paths and refetches a rejected token once', async ()
   const down = await get('/amp/v1/catalog/us/songs/1');
   assert.equal(down.status, 502);
   assert.match((await down.json()).msg, /^developer token unavailable/);
+});
+
+test('upstream 429 pauses forwarding to that host (same as src/amp.rs Cooldown)', async () => {
+  const token = jwt({ iss: 'AMPWebPlay', n: 4 });
+  const base = apple({ token });
+  let edge = 0;
+  stub((url, init) => {
+    if (url.startsWith('https://amp-api-edge.music.apple.com/')) {
+      edge += 1;
+      return reply({ errors: [{ title: 'Too Many Requests' }] }, { status: 429 });
+    }
+    return base(url, init);
+  });
+  for (let i = 0; i < 3; i++) {
+    const res = await get('/amp/v1/catalog/us/songs/1');
+    assert.equal(res.status, 429);
+    const secs = Number(res.headers.get('retry-after'));
+    assert.ok(secs >= 59 && secs <= 75, String(secs));
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.match((await res.json()).msg, /retry in/);
+  }
+  assert.equal(edge, 1, 'requests during the cooldown never reach Apple');
+  const health = await get('/amp/health');
+  assert.equal(health.status, 503);
+  const state = await health.json();
+  assert.ok(state.token && !state.ok && state.cooldown >= 59, JSON.stringify(state));
+
+  resetTokenCache();
+  const t0 = 1_000_000;
+  assert.equal(cooldownStrike('h', t0, 0), 60_000);
+  assert.equal(cooldownStrike('h', t0 + 1000, 0), 59_000, 'in-flight 429s do not escalate');
+  assert.equal(cooldownStrike('h', t0 + 60_000, 0), 120_000);
+  assert.equal(cooldownStrike('h', t0 + 180_000, 0.999999), 300_000);
+  let now = t0 + 480_000;
+  for (let i = 0; i < 10; i++) now += cooldownStrike('h', now, 0);
+  assert.equal(cooldownStrike('h', now, 0), 1_800_000, 'capped at 30 min');
 });
 
 test('a shared token store spares new instances the scrape', async () => {
