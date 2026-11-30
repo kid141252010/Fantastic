@@ -226,7 +226,8 @@ async function withJocStubs(seek, body) {
   globalThis.fetch = async (url) => { calls.push(url); return { ok: true, arrayBuffer: async () => mp4().buffer }; };
   Object.assign(JocLiveEngine.prototype, { openDecoder: async () => {}, pump: async () => {}, seek });
   const player = Object.create(AmPlayer.prototype);
-  Object.assign(player, { volume: 0.4, mixGain: 1, mixer: { volumeChanged() {}, reset() {} } });
+  Object.assign(player, { volume: 0.4, mixGain: 1, spatialInteractive: false, spatialInteractionTimer: null,
+    mixer: { volumeChanged() {}, reset() {} } });
   try { await body(player, calls); } finally {
     if (player.pcm && !player.pcm.controller?.signal.aborted) { if (player.pcm.decoder) player.pcm.decoder.broken = true; player.pcm.destroy(); }
     for (const [name, descriptor] of Object.entries(methods)) {
@@ -277,6 +278,8 @@ test('AmPlayer.tryMode feeds the selected QQ download through JocLiveEngine and 
     const item = qq.qualityItem(qq.toTrack({ id: 'WET' }), 'DAEAC3');
     await player.tryMode('joc2', item, 0.25, 7, true);
     assert.ok(player.pcm instanceof JocLiveEngine);
+    assert.equal(player.pcm.interactive, true);
+    assert.equal(player.spatialInteractive, false);
     assert.deepEqual(calls, [item.downloadUrl]);
     assert.ok(Math.abs(player.current.duration - packets.length * 1536 / 48000) < 1e-10);
     assert.equal(seek, 0.25);
@@ -285,6 +288,29 @@ test('AmPlayer.tryMode feeds the selected QQ download through JocLiveEngine and 
     player.pcm.decoder.broken = true;
     player.pcm.destroy();
     assert.equal(player.pcm.controller.signal.aborted, true);
+  });
+});
+
+test('only QQ DAEAC3 starts in the low-latency tier, in both speaker and binaural modes', async () => {
+  await withJocStubs(async () => {}, async (player) => {
+    player.spatial = {};
+    const track = qq.toTrack({ id: 'WET' });
+    const items = [
+      [qq.qualityItem(track, 'DAEAC3'), true],
+      ...['DA', 'DA448', 'DA1500'].map((quality) => [qq.qualityItem(track, quality), false]),
+      [{ source: 'apple', track: 'WET', codecs: 'ec-3' }, false],
+    ];
+    for (const mode of ['joc2', 'jocbin']) {
+      for (const [item, expected] of items) {
+        const engine = player.createPcm(mode, item);
+        try {
+          assert.equal(engine.interactive, expected, `${item.source}/${item.quality || item.codecs}/${mode}`);
+          engine.setInteractive(false);
+          assert.equal(engine.interactive, expected);
+          assert.equal(player.spatialInteractive, false);
+        } finally { engine.destroy(); }
+      }
+    }
   });
 });
 
@@ -311,6 +337,7 @@ test('AmPlayer.tryMode feeds QQ AC-4 downloads into JocLiveEngine with codec=ac-
       await player.tryMode('joc2', item, 0, 9, true);
       assert.ok(player.pcm instanceof JocLiveEngine);
       assert.equal(player.pcm.codec, 'ac-4');
+      assert.equal(player.pcm.interactive, false);
       assert.equal(calls.at(-1), item.downloadUrl);
       player.pcm.decoder.broken = true;
       player.pcm.destroy();
@@ -323,17 +350,21 @@ test('preparing a QQ PCM voice uses the download opener and releases it on failu
     player.spatial = {};
     const item = qq.qualityItem(qq.toTrack({ id: 'WET' }), 'DAEAC3');
     const voice = await player.prerollVoice(item, 'joc2', 0.25);
-    assert.deepEqual(calls, [item.downloadUrl]);
-    assert.equal(voice.engine.gain.gain.value, 0);
-    voice.engine.decoder.broken = true;
-    voice.release();
+    try {
+      assert.deepEqual(calls, [item.downloadUrl]);
+      assert.equal(voice.engine.gain.gain.value, 0);
+      assert.equal(voice.engine.interactive, true);
+    } finally {
+      voice.engine.decoder.broken = true;
+      voice.release();
+    }
     assert.equal(voice.engine.controller.signal.aborted, true);
     globalThis.fetch = async () => { throw new Error('download failed'); };
     await assert.rejects(player.prerollVoice(item, 'joc2', 0), /download failed/);
   });
 });
 
-test('QQ quality switching enters JocLiveEngine through QQ input and resumes native playback without losing the queue', async () => {
+test('QQ quality and track switching reset EAC3 always-on and Atmos on-demand tiers without losing the queue', async () => {
   await withJocStubs(async function (time) { this.anchorTime = time; }, async (player, calls) => {
     Object.assign(player, {
       source: 'qq', playToken: 0, queueSerial: 0, nextSerial: 0, current: null, pcm: null, spatial: {},
@@ -344,7 +375,7 @@ test('QQ quality switching enters JocLiveEngine through QQ input and resumes nat
     player.clock = player.audio;
     for (const name of ['show', 'showError', 'setLoading', 'renderTrackText', 'renderArtwork', 'renderMode',
       'emit', 'updateMediaSession', 'renderProgress', 'prepareNext', 'extendQueue', 'emitSpatial', 'updatePcm']) player[name] = () => {};
-    await player.playQueue([qq.entryOf(qq.toTrack({ id: 'WET' })), qq.entryOf(qq.toTrack({ id: 'next' }))]);
+    await player.playQueue([qq.entryOf(qq.toTrack({ id: 'WET' })), qq.qualityEntry(qq.toTrack({ id: 'next' }), 'DAEAC3')]);
     const queue = player.queue;
     player.audio.currentTime = 0.25;
     await player.switchVariant(qq.qualityVariant('DAEAC3', { format: 'E-AC-3 JOC' }));
@@ -352,12 +383,32 @@ test('QQ quality switching enters JocLiveEngine through QQ input and resumes nat
     assert.ok(engine instanceof JocLiveEngine);
     assert.deepEqual(calls, ['/qq/song/WET/qualities?basic=1', '/qq/song/WET/download?quality=DAEAC3']);
     assert.equal(player.current.mode, 'joc2');
+    assert.equal(engine.interactive, true);
+    assert.equal(player.spatialInteractive, false);
     assert.equal(engine.currentTime, 0.25);
     assert.equal(engine.paused, false);
     assert.equal(player.queue, queue);
     assert.equal(queue.pos, 0);
     assert.equal(queue.entries[0].quality, 'DAEAC3');
-    engine.decoder.broken = true; // Do not retain the idle Worker timer in this test.
+    const ec3Fetch = globalThis.fetch;
+    const ac4Mp4 = mp4({ codec: 'ac-4', sampleList: new Array(8).fill(ac4FrameBytes(1, 13, 12).payload), sampleDuration: 2048 });
+    globalThis.fetch = async (url) => {
+      if (!/quality=DA(?:448|1500)?$/.test(url)) return ec3Fetch(url);
+      calls.push(url);
+      return { ok: true, arrayBuffer: async () => ac4Mp4.buffer };
+    };
+    for (const quality of ['DA', 'DA448', 'DA1500']) {
+      player.pcm.decoder.broken = true; // Do not retain the idle Worker timer in this test.
+      await player.switchVariant(qq.qualityVariant(quality));
+      assert.equal(engine.controller.signal.aborted, true);
+      assert.equal(player.pcm.codec, 'ac-4');
+      assert.equal(player.pcm.interactive, false);
+      player.pcm.setInteractive(true);
+      assert.equal(player.pcm.interactive, true, 'Atmos still enters low latency on interaction');
+      player.pcm.setInteractive(false);
+      assert.equal(player.pcm.interactive, false, 'Atmos still returns to robust mode on release');
+    }
+    player.pcm.decoder.broken = true;
     await player.switchVariant(qq.qualityVariant('SQ', { format: 'FLAC' }));
     assert.equal(engine.controller.signal.aborted, true);
     assert.equal(player.pcm, null);
@@ -367,5 +418,18 @@ test('QQ quality switching enters JocLiveEngine through QQ input and resumes nat
     assert.equal(player.audio.paused, false);
     assert.equal(player.queue, queue);
     assert.equal(queue.entries[1].track, 'next');
+
+    await player.switchVariant(qq.qualityVariant('DAEAC3'));
+    assert.equal(player.pcm.interactive, true, 'switching back from native starts EAC3 in low latency');
+    const previous = player.pcm;
+    previous.decoder.broken = true;
+    await player.playAt(1);
+    assert.equal(previous.controller.signal.aborted, true);
+    assert.notEqual(player.pcm, previous);
+    assert.equal(player.current.track, 'next');
+    assert.equal(player.pcm.interactive, true, 'the next EAC3 track starts in low latency too');
+    player.pcm.decoder.broken = true;
+    await player.switchVariant(qq.qualityVariant('DA'));
+    assert.equal(player.pcm.interactive, false, 'the next track must not carry EAC3 always-on into Atmos');
   });
 });

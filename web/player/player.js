@@ -1257,7 +1257,7 @@
 
   /**
    * JOC 的实时播放：Worker 只把分段拆成 syncframe 排队，按 AudioWorklet（joc/output-worklet.js）报回的播放进度按需渲染；
-   * 平时提前 2.5 秒稳健补满，空间声场拖动期间缩到约 0.1 秒，音频经 MessagePort 直接从 Worker 送到 AudioWorklet。
+   * QQ DAEAC3 常开约 0.1 秒提前量；其他曲目平时提前 2.5 秒稳健补满，空间交互期间缩到约 0.1 秒，音频经 MessagePort 直接从 Worker 送到 AudioWorklet。
    *   - 时钟仍按上下文时间：一轮（打开或 Seek）的第一批音频渲染好（primed）后，告诉 AudioWorklet 从 anchorContextTime 开始；
    *     断粮时 AudioWorklet 报回缺的帧数，时钟整体顺延；
    *   - 输入结束时 Worker 送出渲染器留着的帧，播放在时长处结束（PcmEngine 的计时器）；
@@ -1267,6 +1267,8 @@
   class JocLiveEngine extends JocEngine {
     constructor(onUpdate, onError, onEnded, options) {
       super(onUpdate, onError, onEnded, options);
+      this.alwaysLowLatency = options.alwaysLowLatency === true;
+      this.interactive = this.alwaysLowLatency;
       this.node = null;
       this.liveTried = false;
       /** 当前一轮的 epoch（Worker 的 primed 带来），旧轮的场景按它丢掉 */
@@ -1296,7 +1298,7 @@
 
     /** 进入空间交互时清除已排队的旧控制音频，并从当前播放位置按新控制重渲染 */
     setInteractive(value) {
-      const interactive = Boolean(value);
+      const interactive = this.alwaysLowLatency || Boolean(value);
       const entering = interactive && !this.interactive;
       if (!entering || !this.node || !this.playlist || !this.decoder || this.epoch < 0) {
         super.setInteractive(interactive);
@@ -4027,6 +4029,7 @@
         engine = new JocLiveEngine(onUpdate, onError, onEnded, {
           mode: mode === 'jocbin' ? 'binaural' : 'speaker',
           codec: isAc4(item?.codecs || item?.codec) ? 'ac-4' : 'ec-3',
+          alwaysLowLatency: item.source === 'qq' && item.quality === 'DAEAC3',
           gainDb: joc.gain,
           dataset: joc.dataset,
           controls,

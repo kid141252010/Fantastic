@@ -87,6 +87,42 @@ test('entering JOC live interaction seeks from the current position to rerender 
   assert.equal(engine.interactive, false);
 });
 
+test('always-on EAC3 keeps the low-latency tier through interaction release and decoder reopens', async () => {
+  const messages = [];
+  const opens = [];
+  const engine = Object.assign(Object.create(JocLiveEngine.prototype), {
+    alwaysLowLatency: true,
+    interactive: true,
+    epoch: 1,
+    node: {},
+    playlist: {},
+    codec: 'ec-3',
+    liveTried: false,
+    attachOutput: async () => ({}),
+    onVisibilityChange() {},
+    decoder: {
+      post: (op, payload) => messages.push({ op, ...payload }),
+      open: async (options) => { opens.push(options); return { epoch: opens.length }; },
+    },
+    seek: () => assert.fail('an already low-latency EAC3 stream must not rerender on interaction'),
+  });
+
+  await engine.openDecoder();
+  engine.setInteractive(true);
+  engine.setInteractive(false);
+  await engine.openDecoder();
+
+  assert.equal(engine.interactive, true);
+  assert.deepEqual(messages, [
+    { op: 'interactive', value: true },
+    { op: 'interactive', value: true },
+  ]);
+  assert.equal(opens[0].interactive, true);
+  assert.ok(opens[0].port);
+  assert.equal(opens[1].interactive, true);
+  assert.equal(opens[1].live, true);
+});
+
 test('interaction reuses Seek preroll, flush and fades while preserving playing or paused state', async () => {
   const outputSource = readFileSync(new URL('../../web/joc/output-worklet.js', import.meta.url), 'utf8');
   for (const paused of [false, true]) {
@@ -211,6 +247,39 @@ test('spatial interaction returns to robust mode after a restartable five-second
     lastGrace.callback();
     assert.equal(player.spatialInteractive, false);
     assert.deepEqual(modes, [true, false]);
+  } finally {
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+  }
+});
+
+test('spatial grace expiration leaves EAC3 low latency without keeping the player interactive', () => {
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  const timers = [];
+  global.setTimeout = (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; };
+  global.clearTimeout = () => {};
+  try {
+    const modes = [];
+    const engine = Object.assign(Object.create(JocLiveEngine.prototype), {
+      alwaysLowLatency: true, interactive: true,
+      decoder: { post: (_op, { value }) => modes.push(value) },
+    });
+    const player = Object.assign(Object.create(AmPlayer.prototype), {
+      pcm: engine, spatialInteractive: false, spatialInteractionTimer: null,
+    });
+
+    player.setSpatialInteractive(false);
+    assert.equal(timers.length, 0, 'EAC3 needs no gesture to stay in the low-latency tier');
+    player.setSpatialInteractive(true);
+    player.setSpatialInteractive(false);
+    assert.equal(timers[0].delay, 5000);
+    timers[0].callback();
+
+    assert.equal(engine.interactive, true);
+    assert.equal(player.spatialInteractive, false, 'always-on playback must not leak into the next track');
+    assert.equal(player.spatialInteractionTimer, null);
+    assert.deepEqual(modes, [true, true]);
   } finally {
     global.setTimeout = realSetTimeout;
     global.clearTimeout = realClearTimeout;
