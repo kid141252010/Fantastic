@@ -1491,6 +1491,23 @@ body.artist-themed :is(.page, .navigation), body.detail-themed:not(.joe-light) :
 .shelf-chevron { width: 12px; height: 12px; flex: 0 0 auto; color: var(--faint); }
 .artist-themed .shelf-chevron { color: var(--muted); }
 
+/* featured-release 沿 next 展开；仅恢复艺人页该货架使用的原地网格样式 */
+.artist-page .shelf-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.artist-page .shelf-all { padding: 4px 0; border: 0; background: none; color: var(--accent); font-size: 13px; font-weight: 600; }
+.artist-page.artist-themed .shelf-all { color: var(--muted); }
+.artist-page .shelf-all:disabled { opacity: .5; }
+.artist-page .shelf-all[hidden] { display: none; }
+.artist-page .shelf.expanded { grid-auto-flow: row; grid-template-columns: repeat(6, minmax(0, 1fr)); row-gap: 24px; overflow-x: visible; }
+.artist-page .shelf.expanded:has(.shelf-item.mv) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1000px) {
+  .artist-page .shelf.expanded { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .artist-page .shelf.expanded:has(.shelf-item.mv) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .artist-page .shelf.expanded { margin-inline: 0; padding: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 14px; }
+  .artist-page .shelf.expanded:has(.shelf-item.mv) { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* 关于：简介（6 行折叠）与家乡 / 出生 / 流派 */
 .artist-about { scroll-margin-top: 24px; }
 .artist-about-body { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 32px; align-items: start; }

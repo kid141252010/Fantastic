@@ -334,11 +334,41 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
       const items = ((v && v.data) || []).filter((res) => res.attributes && SHELF_TYPES.has(res.type));
       if (!items.length) continue;
       const shelf = el('div', { className: 'shelf' }, ...items.map((res) => shelfItem(key, res)));
-      const heading = el('h2', { className: 'shelf-heading' });
-      setHeading(heading, key, v);
-      sections.push(el('section', { className: 'shelf-section' }, heading, shelf));
+      let head = el('h2', { className: 'shelf-heading' });
+      // featured-release 没有对应的「查看全部」页，沿 next 原地展开（与同步前一致）。
+      if (key === 'featured-release') {
+        head.textContent = (v.attributes && v.attributes.title) || key;
+        head = el('div', { className: 'shelf-head' }, head);
+        if (v.next) {
+          const all = el('button', { className: 'shelf-all', type: 'button', textContent: t('artist.seeAll', { name: head.textContent }) });
+          all.addEventListener('click', () => expandShelf(key, v.next, shelf, all));
+          head.append(all);
+        }
+      } else {
+        setHeading(head, key, v);
+      }
+      sections.push(el('section', { className: 'shelf-section' }, head, shelf));
     }
     $('shelves').replaceChildren(...sections);
+  }
+
+  async function expandShelf(key, next, shelf, button) {
+    button.disabled = true;
+    const token = loadToken;
+    try {
+      for (let more = next, pages = 0; more && pages < 30; pages++) {
+        const page = await amp(more);
+        if (token !== loadToken || signal.aborted) return;
+        shelf.append(...(page.data || []).filter((res) => res.attributes && SHELF_TYPES.has(res.type)).map((res) => shelfItem(key, res)));
+        more = page.next;
+      }
+      shelf.classList.add('expanded');
+      button.hidden = true;
+    } catch (err) {
+      toast(t('artist.failed', { msg: err.message }));
+    } finally {
+      button.disabled = false;
+    }
   }
 
   /* ---------- 关于：artistBio 与家乡 / 出生 / 流派（官网 artist-bio） ---------- */
