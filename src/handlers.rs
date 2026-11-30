@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use crate::{assets, log};
 use crate::links::{
-    is_charts_path, is_editorial_link, is_library_path, is_radio_path, is_settings_path, parse_album_link, parse_artist_link, parse_mv_link,
+    is_charts_path, is_editorial_link, is_for_you_path, is_library_path, is_radio_path, is_settings_path, parse_album_link, parse_artist_link, parse_mv_link,
     parse_playlist_link, parse_post_link, parse_song_link, parse_station_link,
 };
 use crate::state::AppState;
@@ -23,6 +23,11 @@ pub async fn app_handler(headers: HeaderMap) -> Response<Body> {
 
 /// 其余路径：Apple Music 页面路径本身也是 "https://..."（`/` 后拼接官网地址），
 /// 歌曲 / MV / post / 专辑 / 歌单 / 艺人 / 电台页、编辑页、广播、资料库页与设置中心都返回单页应用，其他一律 404
+/// `--amp-only` 下除 amp-api 代理外的路径
+pub async fn not_found_handler() -> Response<Body> {
+    json_response(StatusCode::NOT_FOUND, json!({ "code": 1, "msg": "Not found (amp-only node)" }))
+}
+
 pub async fn fallback_handler(uri: Uri, headers: HeaderMap) -> Response<Body> {
     let path = uri.path().strip_prefix('/').unwrap_or(uri.path());
     let normalized = path.replacen("https:/music.apple.com/", "https://music.apple.com/", 1);
@@ -42,6 +47,7 @@ pub async fn fallback_handler(uri: Uri, headers: HeaderMap) -> Response<Body> {
         || is_charts_path(path)
         || is_library_path(path)
         || is_radio_path(path)
+        || is_for_you_path(path)
         || is_settings_path(path)
     {
         return app_handler(headers).await;
@@ -452,7 +458,26 @@ mod tests {
             assert_eq!(response.headers()[axum::http::header::CACHE_CONTROL], "no-store", "{path}");
         }
         // 页面地址仍返回外壳
-        for path in ["/https://music.apple.com/song/name/123?i=456", "/https:/music.apple.com/album/123", "/https:/y.qq.com/n/ryqq/songDetail/123/?x=1", "/library/songs", "/radio", "/https://music.apple.com/us/station/apple-music-1/ra.978194965", "/https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV", "/https://y.qq.com/n/ryqq/songDetail/123/", "/https://y.qq.com/n/ryqq/singer/0025NhlN2yWrP4", "/https://y.qq.com/n/ryqq/albumDetail/000MkMni19ClKG", "/https://y.qq.com/n/ryqq/playlist/7039749142", "/https://y.qq.com/n/ryqq/mv/v/w0026q7f01a", "/https://music.163.com/song?id=347230", "/https:/music.163.com/album?id=347230&foo=bar", "/ncm-artist/347230"] {
+        for path in [
+            "/https://music.apple.com/song/name/123?i=456",
+            "/https:/music.apple.com/album/123",
+            "/https:/y.qq.com/n/ryqq/songDetail/123/?x=1",
+            "/library/songs",
+            "/radio",
+            "/home",
+            "/home/see-all/7-2Tqlz47h9yro",
+            "/https://music.apple.com/cn/home",
+            "/https://music.apple.com/us/station/apple-music-1/ra.978194965",
+            "/https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV",
+            "/https://y.qq.com/n/ryqq/songDetail/123/",
+            "/https://y.qq.com/n/ryqq/singer/0025NhlN2yWrP4",
+            "/https://y.qq.com/n/ryqq/albumDetail/000MkMni19ClKG",
+            "/https://y.qq.com/n/ryqq/playlist/7039749142",
+            "/https://y.qq.com/n/ryqq/mv/v/w0026q7f01a",
+            "/https://music.163.com/song?id=347230",
+            "/https:/music.163.com/album?id=347230&foo=bar",
+            "/ncm-artist/347230",
+        ] {
             let page = fallback_handler(path.parse().unwrap(), HeaderMap::new()).await;
             assert_eq!(page.status(), StatusCode::OK, "{path}");
         }

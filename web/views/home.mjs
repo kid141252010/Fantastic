@@ -5,9 +5,9 @@ import { createActions } from './actions.mjs';
 import { amp, artUrl } from '../amp.mjs';
 import { parseAppleLink } from './links.mjs';
 import { createResults, toItem, el, artNode, explicitBadge, KIND_LABELS } from './search-results.mjs';
-import { loadCategories, brickNode, brickSkeletons } from './categories.mjs';
 import * as qq from '../sources/qq.mjs';
 import * as ncm from '../sources/ncm.mjs';
+import { loadCategories, brickNode, brickSkeletons, forYouBrick } from './categories.mjs';
 
 const { AmI18n } = window;
 const { t } = AmI18n;
@@ -19,7 +19,7 @@ export const styles = ['/assets/views/library.css'];
 const DETECT_LABELS = {
   song: 'home.detectSong', 'music-video': 'home.detectMv', post: 'home.detectPost', album: 'home.detectAlbum', playlist: 'home.detectPlaylist', artist: 'home.detectArtist',
   room: 'home.detectRoom', 'multi-room': 'home.detectRoom', grouping: 'home.detectGrouping', curator: 'home.detectCurator', new: 'home.detectNew',
-  'new/top-charts': 'charts.title', station: 'station.pageTitle',
+  'new/top-charts': 'charts.title', station: 'station.pageTitle', home: 'forYou.title',
 };
 
 export function mount({ root, signal, player, navigate, onLangChange, toast, loadStatus }) {
@@ -47,7 +47,7 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     $('storefront').hidden = source !== 'apple';
     // 示例链接、类别浏览与音质说明都是 Apple Music 的
     for (const node of root.querySelectorAll('.examples, .formats-section')) node.hidden = source !== 'apple';
-    $('categories').hidden = source !== 'apple' || categoriesEmpty;
+    $('categories').hidden = source !== 'apple';
     input.dataset.i18nAttr = source === 'ncm' ? 'placeholder=ncm.placeholder' : source === 'qq' ? 'placeholder=qq.placeholder' : 'placeholder=home.placeholder';
     input.placeholder = t(source === 'ncm' ? 'ncm.placeholder' : source === 'qq' ? 'qq.placeholder' : 'home.placeholder');
     try { localStorage.setItem('am-hook:source', source); } catch {}
@@ -108,11 +108,11 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     submitLabel.textContent = t(submitLabel.dataset.i18n);
     detectEl.hidden = !link;
     if (!link) return;
-    const apple = link.match(/^https:\/\/music\.apple\.com\/(?:([a-z]{2})\/)?(song|music-video|post|album|playlist|artist|station|room|multi-room|grouping|curator|new\/top-charts|new)\b/);
+    const apple = link.match(/^https:\/\/music\.apple\.com\/(?:([a-z]{2})\/)?(song|music-video|post|album|playlist|artist|station|room|multi-room|grouping|curator|new\/top-charts|new|home)\b/);
     const ncm = link.match(/^https:\/\/music\.163\.com\/(song|album|artist|playlist)\b/);
     const qq = link.match(/^https:\/\/y\.qq\.com\/n\/ryqq(?:_v2)?\/(songDetail|albumDetail|singer|playlist|mv\/v)\//);
     const kind = apple?.[2] || ncm?.[1] || ({ songDetail: 'song', albumDetail: 'album', singer: 'artist', playlist: 'playlist', 'mv/v': 'music-video' })[qq?.[1]];
-    detectEl.textContent = t(DETECT_LABELS[kind]);
+    detectEl.textContent = t(DETECT_LABELS[kind]) + (apple?.[1] ? ` · ${apple[1].toUpperCase()}` : '');
   }
 
   // 示例链接：填入输入框，按“解析”即可打开
@@ -397,9 +397,10 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
   const categoriesEl = $('categories');
   const toggle = $('categories-toggle');
   let categoriesToken = 0;
-  // 类别只属于 Apple Music：QQ 音源下不请求，切回 Apple Music 时再加载；没有类别时整块隐藏
+  // 类别只属于 Apple Music：QQ 音源下不请求，切回 Apple Music 时再加载。
   let categoriesLoaded = false;
-  let categoriesEmpty = false;
+  // 本站的「为你推荐」入口固定在第一位：类别加载中、失败或为空时也显示
+  const forYou = forYouBrick({ signal });
 
   // 默认折叠：只显示第一行（手机两列时两行），按钮展开全部；展开状态按浏览器记住
   const EXPANDED_KEY = 'am-hook:categories-expanded';
@@ -450,12 +451,12 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     if (source !== 'apple') return;
     const token = ++categoriesToken;
     categoriesLoaded = true;
-    categoriesEmpty = false;
     categoriesEl.hidden = false;
     categoriesEl.setAttribute('aria-busy', 'true');
     // 已有砖块（切换语言 / 地区）时保留到新数据返回，避免整块闪烁
-    if (!grid.querySelector('a.brick')) {
-      grid.replaceChildren(...brickSkeletons());
+    forYou.refresh();
+    if (!grid.querySelector('a.brick:not(.brick-for-you)')) {
+      grid.replaceChildren(forYou, ...brickSkeletons(11));
       applyCollapse();
     }
     $('categories-error').hidden = true;
@@ -465,12 +466,11 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
       const { title, bricks } = await loadCategories(cc, await catalogLang());
       if (token !== categoriesToken || signal.aborted) return;
       $('categories-title').textContent = title || t('home.categories');
-      if (!bricks.length) { categoriesEmpty = true; categoriesEl.hidden = true; return; }
-      grid.replaceChildren(...bricks.map(brickNode));
+      grid.replaceChildren(forYou, ...bricks.map(brickNode));
       applyCollapse();
     } catch (error) {
       if (token !== categoriesToken || signal.aborted) return;
-      grid.replaceChildren();
+      grid.replaceChildren(forYou);
       toggle.hidden = true;
       const failed = $('categories-error');
       failed.hidden = false;
@@ -504,6 +504,7 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     renderVersion();
     applyCollapse();
     renderDetect();
+    forYou.refresh();
     closeSuggest();
     if (!errorEl.hidden && errorKey) errorEl.textContent = t(errorKey);
     applySource();

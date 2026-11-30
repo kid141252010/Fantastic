@@ -55,7 +55,7 @@ test('NCM routes official query paths and legacy aliases behind the enable gate'
   const code = source.slice(start, end).replace('export function route', 'function route');
   const env = (enabled) => ({
     location: new URL('https://test/'), window: { FANTASTIC_HOST: { ncmEnabled: enabled } },
-    regionlessResource: () => null, PAGES: [], CHARTS_PATH: /$^/,
+    regionlessResource: () => null, PAGES: [], CHARTS_PATH: /$^/, FOR_YOU_PATH: /^\/home(?:\/see-all\/[0-9A-Za-z._-]{1,128})?\/?$/,
   });
   const route = (enabled) => runInNewContext(`${code}\nroute`, env(enabled));
   const on = route(true);

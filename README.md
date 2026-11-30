@@ -17,7 +17,7 @@
 
 </div>
 
-Fantastic is a music web player written in Rust that puts **Apple Music** and **QQ Music** in one player: each source keeps its own queue while sharing the player bar and lyrics view. A NetEase Cloud Music (NCM) source is planned.
+Fantastic is a music web player written in Rust that puts **Apple Music** and **QQ Music** in one player: each source keeps its own queue while sharing the player bar and lyrics view, with a NetEase Cloud Music (NCM) source too.
 
 Live demo: <https://music.1412.tech>
 
@@ -36,9 +36,10 @@ QQ page URLs use the site origin followed by the original link, for example `/ht
 **Apple Music**
 
 - Every quality: lossless ALAC (up to 24-bit / 192 kHz), Dolby Atmos, AAC / HE-AAC / binaural / downmix, and music videos up to 4K Dolby Vision.
-- **Decrypted in the browser**: the server only talks to wrapper-lite; media comes straight from Apple's CDN and is decrypted with WebAssembly in Web Workers.
-- Search, New, Top Charts, Radio and stations, album / playlist / artist / editorial pages; AutoMix transitions.
-- Batch downloads (iTunes tags, cover art, lyrics; ZIP / folder / files; name templates), motion artwork with albums / playlists, a save-artwork menu on every cover, and the ALAC defect check.
+- **Decrypted in the browser**: the server talks to wrapper-lite; media comes straight from Apple's CDN and is decrypted with WebAssembly in Web Workers.
+- Search, For You (your account's Home page), New, Top Charts, Radio and stations, and album / playlist / artist / editorial pages; AutoMix transitions and synced lyrics.
+- Batch downloads with iTunes tags, cover art and lyrics in ZIP / folder / file output with name templates; save motion artwork with albums / playlists or any cover individually.
+- ALAC defect check: find escape frames overwritten across an album without requesting `/key`, with packaging date and the actual bit depth and bandwidth of the first 15 seconds.
 
 **QQ Music**
 
