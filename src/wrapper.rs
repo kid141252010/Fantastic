@@ -67,12 +67,11 @@ impl Reply {
         serde_json::from_slice(&self.body)
     }
 
-    fn failed(&self, lyrics: bool) -> bool {
-        let code = self.json::<serde_json::Value>().ok().and_then(|v| v.get("code")?.as_i64());
-        // 没有歌词是正常结果，不额外消耗公益服额度
-        if lyrics && (self.status == StatusCode::NOT_FOUND || (self.status.is_success() && code == Some(404))) {
-            return false;
-        }
+    fn failed(&self) -> bool {
+        let code = self
+            .json::<serde_json::Value>()
+            .ok()
+            .and_then(|v| v.get("code")?.as_i64());
         !self.status.is_success() || code != Some(0)
     }
 }
@@ -194,7 +193,7 @@ impl Wrapper {
 
     async fn status_once(&self, timeout: Duration) -> Result<serde_json::Value, String> {
         let reply = self.send_once(self.get("/status").timeout(timeout)).await.map_err(|e| e.to_string())?;
-        if reply.failed(false) {
+        if reply.failed() {
             return Err("wrapper-lite unavailable".into());
         }
         reply.json().map_err(|e| e.to_string())
@@ -218,9 +217,8 @@ impl Wrapper {
             *target.timeout_mut() = original.timeout().copied();
             Some((fallback, RequestBuilder::from_parts(fallback.client.clone(), target)))
         });
-        let lyrics = request.try_clone().and_then(|r| r.build().ok()).is_some_and(|r| r.url().path().ends_with("/lyrics"));
         let result = self.send_once(request).await;
-        if result.as_ref().map_or(true, |reply| reply.failed(lyrics)) {
+        if result.as_ref().map_or(true, Reply::failed) {
             if let Some((fallback, request)) = backup {
                 return fallback.send_once(request).await;
             }
@@ -618,9 +616,10 @@ mod tests {
         }
         for missing in [6, 7] {
             mode.store(missing, Ordering::SeqCst);
-            wrapper.send(wrapper.get("/lyrics")).await.unwrap();
+            let reply = wrapper.send(wrapper.get("/lyrics")).await.unwrap();
+            assert_eq!(read(reply), "fallback", "missing lyrics mode {missing}");
         }
-        assert_eq!(calls.lock().unwrap().len(), 5, "missing lyrics do not trigger fallback");
+        assert_eq!(calls.lock().unwrap().len(), 7, "both lyric 404 forms trigger fallback");
         mode.store(1, Ordering::SeqCst);
         let license = serde_json::json!({ "challenge": "AAAA", "uri": "data:;base64,AA==" });
         wrapper.send(wrapper.post("/license").json(&license)).await.unwrap();
@@ -639,7 +638,7 @@ mod tests {
         // 新请求仍然先试优先服务
         mode.store(0, Ordering::SeqCst);
         assert_eq!(read(wrapper.send(wrapper.get("/status")).await.unwrap()), "primary");
-        assert_eq!(calls.lock().unwrap().len(), 6);
+        assert_eq!(calls.lock().unwrap().len(), 8);
 
         // 优先服务连不上时也能兜底，且只发送备用服务自己的凭据
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -661,6 +660,94 @@ mod tests {
         config.wrapper_fallback.as_mut().unwrap().url = config.wrapper_url.clone();
         let wrapper = Wrapper::new(&config);
         assert!(wrapper.send(wrapper.get("/status")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_lyrics_falls_back_on_not_found() {
+        use crate::state::WrapperFallbackConfig;
+        use axum::{body::Body, http::Request, response::IntoResponse};
+
+        let primary_mode = Arc::new(AtomicUsize::new(0));
+        let primary_response = primary_mode.clone();
+        let primary = axum::Router::new().fallback(move |_request: Request<Body>| {
+            let mode = primary_response.load(Ordering::SeqCst);
+            async move {
+                let (status, body) = match mode {
+                    0 => (StatusCode::NOT_FOUND, "no lyrics"),
+                    1 => (StatusCode::OK, r#"{"code":404,"msg":"no lyrics"}"#),
+                    _ => (
+                        StatusCode::OK,
+                        r#"{"code":0,"data":{"lyrics":"<tt>primary lyrics</tt>"}}"#,
+                    ),
+                };
+                (status, body).into_response()
+            }
+        });
+
+        let fallback_mode = Arc::new(AtomicUsize::new(0));
+        let fallback_response = fallback_mode.clone();
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let received = fallback_calls.clone();
+        let fallback = axum::Router::new().fallback(move |_request: Request<Body>| {
+            let mode = fallback_response.load(Ordering::SeqCst);
+            let received = received.clone();
+            async move {
+                received.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = match mode {
+                    0 => (
+                        StatusCode::OK,
+                        r#"{"code":0,"data":{"lyrics":"<tt>fallback lyrics</tt>"}}"#,
+                    ),
+                    1 => (StatusCode::NOT_FOUND, "no lyrics"),
+                    _ => (StatusCode::OK, r#"{"code":404,"msg":"no lyrics"}"#),
+                };
+                (status, body).into_response()
+            }
+        });
+
+        async fn serve(app: axum::Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            url
+        }
+
+        let mut config = config(format!("{}/primary", serve(primary).await), 0, 0, None);
+        config.wrapper_fallback = Some(WrapperFallbackConfig {
+            url: format!("{}/backup", serve(fallback).await),
+            auth: None,
+            rate: 0,
+            concurrency: 1,
+        });
+        let wrapper = Wrapper::new(&config);
+
+        // 主服两种 404 都应请求兜底；兜底有词时返回原文，两边均未命中时返回无歌词
+        let mut expected_calls = 0;
+        for missing in 0..=1 {
+            primary_mode.store(missing, Ordering::SeqCst);
+            for response in 0..=2 {
+                fallback_mode.store(response, Ordering::SeqCst);
+                let lyrics = wrapper.fetch_lyrics("6829122414", None, None).await.unwrap();
+                if response == 0 {
+                    assert!(matches!(
+                        lyrics,
+                        Lyrics::Found(ttml) if ttml == "<tt>fallback lyrics</tt>"
+                    ));
+                } else {
+                    assert!(matches!(lyrics, Lyrics::NotFound));
+                }
+                expected_calls += 1;
+                assert_eq!(fallback_calls.load(Ordering::SeqCst), expected_calls);
+            }
+        }
+
+        // 主服命中歌词时不请求兜底
+        primary_mode.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            wrapper.fetch_lyrics("6829122414", None, None).await.unwrap(),
+            Lyrics::Found(ttml) if ttml == "<tt>primary lyrics</tt>"
+        ));
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), expected_calls);
     }
 
     #[tokio::test]
