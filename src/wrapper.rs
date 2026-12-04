@@ -148,7 +148,7 @@ impl Wrapper {
             fallback,
             fallback_keepalive: None,
         };
-        if !fallback_client {
+        if !fallback_client && config.wrapper_relay {
             if let Some(fallback) = wrapper.fallback.as_ref().cloned() {
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                     wrapper.fallback_keepalive = Some(runtime.spawn(async move {
