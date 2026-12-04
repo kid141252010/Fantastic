@@ -14,6 +14,7 @@ use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::state::Config;
@@ -85,28 +86,47 @@ pub struct Wrapper {
     stats: QueueStats,
     /// 见 [`ABANDONED_HOLD`]；测试中改短
     abandoned_hold: Duration,
-    fallback: Option<Box<Wrapper>>,
+    fallback: Option<Arc<Wrapper>>,
+    /// 兜底连接池的后台探活；随主实例销毁
+    fallback_keepalive: Option<JoinHandle<()>>,
 }
 
 impl Wrapper {
     /// `config.wrapper_auth` 应已经过 [`normalize_authorization`]
     pub fn new(config: &Config) -> Self {
-        let fallback = config.wrapper_fallback.as_ref().map(|fallback| {
-            let mut next = config.clone();
-            next.wrapper_url = fallback.url.clone();
-            next.wrapper_auth = fallback.auth.clone();
-            next.wrapper_rate = fallback.rate;
-            next.wrapper_concurrency = fallback.concurrency;
-            next.wrapper_fallback = None;
-            Box::new(Self::new(&next))
-        });
-        // 每个请求使用新连接、不保留空闲连接：wrapper-lite 常经 QEMU 用户态网络转发端口，
-        // 空闲的转发连接可能被静默丢弃，复用时请求会一直挂到超时；本机建立连接的开销可以忽略
-        let client = Client::builder()
+        Self::new_inner(config, false)
+    }
+
+    fn new_inner(config: &Config, fallback_client: bool) -> Self {
+        let fallback = if fallback_client {
+            None
+        } else {
+            config.wrapper_fallback.as_ref().map(|fallback| {
+                let mut next = config.clone();
+                next.wrapper_url = fallback.url.clone();
+                next.wrapper_auth = fallback.auth.clone();
+                next.wrapper_rate = fallback.rate;
+                next.wrapper_concurrency = fallback.concurrency;
+                next.wrapper_fallback = None;
+                Arc::new(Self::new_inner(&next, true))
+            })
+        };
+        // 主客户端每个请求使用新连接、不保留空闲连接：wrapper-lite 常经 QEMU 用户态网络转发端口，
+        // 空闲的转发连接可能被静默丢弃，复用时请求会一直挂到超时；本机建立连接的开销可以忽略。
+        // 兜底是公网正常服务器，使用单独的小型连接池并由后台探活保持连接。
+        let mut client_builder = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(0)
+            .tcp_nodelay(true);
+        client_builder = if fallback_client {
+            client_builder
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_keepalive(Duration::from_secs(30))
+        } else {
+            client_builder.pool_max_idle_per_host(0)
+        };
+        let client = client_builder
             .http1_only()
             .no_gzip()
             .no_brotli()
@@ -117,7 +137,7 @@ impl Wrapper {
             value.set_sensitive(true);
             Some(value)
         });
-        Self {
+        let mut wrapper = Self {
             url: config.wrapper_url.clone(),
             client,
             authorization,
@@ -126,7 +146,27 @@ impl Wrapper {
             stats: QueueStats::default(),
             abandoned_hold: ABANDONED_HOLD,
             fallback,
+            fallback_keepalive: None,
+        };
+        if !fallback_client && config.wrapper_relay {
+            if let Some(fallback) = wrapper.fallback.as_ref().cloned() {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    wrapper.fallback_keepalive = Some(runtime.spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(45));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        // interval 的第一次 tick 立即返回；探活从 45 秒后开始。
+                        interval.tick().await;
+                        loop {
+                            interval.tick().await;
+                            if let Err(error) = fallback.status_probe().await {
+                                tracing::debug!(error = %error, "wrapper fallback keepalive probe failed");
+                            }
+                        }
+                    }));
+                }
+            }
         }
+        wrapper
     }
 
     /// 当前排队情况；`delayed` 与 `longest_wait` 只统计上次调用以来的请求
@@ -167,9 +207,9 @@ impl Wrapper {
 
     /// 主备各查一次状态并合并地区，保持主服在前；单边不可用时仍返回另一边的地区
     pub async fn fetch_status(&self, timeout: Duration) -> Result<serde_json::Value, String> {
-        let (primary, fallback) = tokio::join!(self.status_once(timeout), async {
+        let (primary, fallback) = tokio::join!(self.status_once(timeout, true), async {
             match &self.fallback {
-                Some(fallback) => Some(fallback.status_once(timeout).await),
+                Some(fallback) => Some(fallback.status_once(timeout, true).await),
                 None => None,
             }
         });
@@ -191,12 +231,24 @@ impl Wrapper {
         Ok(payload)
     }
 
-    async fn status_once(&self, timeout: Duration) -> Result<serde_json::Value, String> {
-        let reply = self.send_once(self.get("/status").timeout(timeout)).await.map_err(|e| e.to_string())?;
+    /// `use_limits` 为 false 时供后台探活使用，不占业务请求的限流或并发名额。
+    async fn status_once(&self, timeout: Duration, use_limits: bool) -> Result<serde_json::Value, String> {
+        let request = self.get("/status").timeout(timeout);
+        let reply = if use_limits {
+            self.send_once(request).await
+        } else {
+            read_reply(request).await
+        }
+        .map_err(|e| e.to_string())?;
         if reply.failed() {
             return Err("wrapper-lite unavailable".into());
         }
         reply.json().map_err(|e| e.to_string())
+    }
+
+    /// 后台探活复用 `status_once` 的 `/status` 与实例鉴权路径。
+    async fn status_probe(&self) -> Result<serde_json::Value, String> {
+        self.status_once(Duration::from_secs(10), false).await
     }
 
     /// 在并发与速率限制内发送请求并读完响应体。先取并发名额再占速率配额，
@@ -304,6 +356,14 @@ impl Wrapper {
         match v.data.and_then(|data| data.lyrics).filter(|ttml| !ttml.trim().is_empty()) {
             Some(ttml) => Ok(Lyrics::Found(ttml)),
             None => Ok(Lyrics::NotFound),
+        }
+    }
+}
+
+impl Drop for Wrapper {
+    fn drop(&mut self) {
+        if let Some(task) = self.fallback_keepalive.take() {
+            task.abort();
         }
     }
 }
@@ -486,6 +546,8 @@ struct LyricsData {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -748,6 +810,55 @@ mod tests {
             Lyrics::Found(ttml) if ttml == "<tt>primary lyrics</tt>"
         ));
         assert_eq!(fallback_calls.load(Ordering::SeqCst), expected_calls);
+    }
+
+    #[tokio::test]
+    async fn test_primary_and_fallback_connection_pool_behavior() {
+        use axum::extract::ConnectInfo;
+        use axum::routing::get;
+        use crate::state::WrapperFallbackConfig;
+
+        async fn serve_counter(connections: Arc<std::sync::Mutex<HashSet<SocketAddr>>>) -> String {
+            let app = axum::Router::new().route("/status", get(move |ConnectInfo(address): ConnectInfo<SocketAddr>| {
+                let connections = connections.clone();
+                async move {
+                    connections.lock().unwrap().insert(address);
+                    axum::Json(serde_json::json!({ "code": 0 }))
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+            });
+            url
+        }
+
+        let primary_connections = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let primary_url = serve_counter(primary_connections.clone()).await;
+        let primary = Wrapper::new(&config(primary_url, 0, 0, None));
+        for _ in 0..2 {
+            primary.send(primary.get("/status")).await.unwrap();
+        }
+        assert_eq!(primary_connections.lock().unwrap().len(), 2, "主客户端必须继续为每个请求建立新连接");
+
+        let fallback_connections = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let fallback_url = serve_counter(fallback_connections.clone()).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let mut fallback_config = config(primary_url, 0, 0, None);
+        fallback_config.wrapper_fallback = Some(WrapperFallbackConfig {
+            url: fallback_url,
+            auth: None,
+            rate: 0,
+            concurrency: 1,
+        });
+        let fallback_wrapper = Wrapper::new(&fallback_config);
+        for _ in 0..2 {
+            fallback_wrapper.send(fallback_wrapper.get("/status")).await.unwrap();
+        }
+        assert_eq!(fallback_connections.lock().unwrap().len(), 1, "兜底客户端应复用同一条连接");
     }
 
     #[tokio::test]
